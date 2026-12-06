@@ -1,0 +1,28 @@
+# Node / Electron build artifacts & dependencies
+frontend/node_modules/
+frontend/.vite/
+frontend/out/
+
+# Python caches & runtime temp/log/state directories
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/.test-tmp/
+backend/temp/
+backend/logs/
+backend/state/
+monitor/
+resume/
+temp/
+inspection/
+
+# Large binaries, downloaded AI models, cached VODs, gameplay MP4s, and exported clips (>100 MB GitHub limit)
+backend/models/whisper/
+backend/cache/
+backend/gameplay_pool/
+backend/output/
+tools/
+
+# Secrets / local environment files
+.env
+.env.*

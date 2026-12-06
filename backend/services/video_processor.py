@@ -1,0 +1,939 @@
+import html
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import time
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from backend.models.schemas import ClipConfig, FacecamPosition, normalize_kick_streamer_overlay
+
+logger = logging.getLogger(__name__)
+KICK_LAYERS_DIR = Path(r"D:\V AI\backend\assets\kick_layers")
+
+_EDGE_PATHS = (
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+
+
+class VideoProcessor:
+    def __init__(self):
+        self.ffmpeg_path = r"D:\V AI\tools\ffmpeg\bin\ffmpeg.exe"
+        self.ffprobe_path = self.ffmpeg_path.replace('ffmpeg.exe', 'ffprobe.exe')
+
+    def _render_hook_png(
+        self,
+        hook_text: str,
+        target_w: int,
+        target_h: int,
+        fs: int,
+        vx: float,
+        vy: float,
+        width_pct: float,
+        opacity: float,
+        radius: int,
+        temp_dir: Path,
+        theme: str = "light",
+    ) -> Optional[str]:
+        """Render the hook caption banner as a transparent RGBA PNG with color Windows emojis via Edge."""
+        edge_exe = next((p for p in _EDGE_PATHS if os.path.exists(p)), None)
+        if not edge_exe:
+            return None
+
+        clamped_opacity = max(0.0, min(1.0, opacity))
+        clamped_w = max(25.0, min(95.0, width_pct))
+        left_px = max(80, min(target_w - 80, int(target_w * vx)))
+        top_px = max(60, min(target_h - 60, int(target_h * vy)))
+        pad_v = max(12, int(fs * 0.34))
+        pad_h = max(18, int(fs * 0.52))
+        safe_text = html.escape(" ".join(hook_text.split()))
+        is_dark = str(theme).lower() == "dark"
+        bg_rgba = (
+            f"rgba(11, 16, 29, {clamped_opacity:.3f})"
+            if is_dark else
+            f"rgba(255, 255, 255, {clamped_opacity:.3f})"
+        )
+        fg_color = "#FFFFFF" if is_dark else "#000000"
+        border_rule = (
+            "border: 2px solid rgba(255, 255, 255, 0.18); "
+            "box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);"
+            if is_dark else
+            "box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);"
+        )
+
+        html_doc = f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    width: {target_w}px;
+    height: {target_h}px;
+    overflow: hidden;
+    background: transparent;
+  }}
+  .banner {{
+    position: absolute;
+    left: {left_px}px;
+    top: {top_px}px;
+    transform: translate(-50%, -50%);
+    max-width: {clamped_w:.1f}%;
+    width: max-content;
+    background: {bg_rgba};
+    color: {fg_color};
+    {border_rule}
+    border-radius: {max(0, radius)}px;
+    padding: {pad_v}px {pad_h}px;
+    font-family: "Segoe UI", Arial, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+    font-size: {fs}px;
+    font-weight: 700;
+    line-height: 1.26;
+    text-align: center;
+    overflow-wrap: break-word;
+    white-space: normal;
+  }}
+</style>
+</head>
+<body>
+  <div class="banner">{safe_text}</div>
+</body>
+</html>
+"""
+        html_path: Optional[str] = None
+        profile_dir: Optional[str] = None
+        png_path: Optional[str] = None
+        try:
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            fd_html, html_path = tempfile.mkstemp(prefix="hook_", suffix=".html", dir=str(temp_dir))
+            with os.fdopen(fd_html, 'w', encoding='utf-8') as f:
+                f.write(html_doc)
+            fd_png, png_path = tempfile.mkstemp(prefix="hook_", suffix=".png", dir=str(temp_dir))
+            os.close(fd_png)
+            profile_dir = tempfile.mkdtemp(prefix="hook_edge_", dir=str(temp_dir))
+
+            cmd = [
+                edge_exe,
+                "--headless",
+                "--disable-gpu",
+                "--no-sandbox",
+                f"--user-data-dir={profile_dir}",
+                "--default-background-color=00000000",
+                f"--window-size={target_w},{target_h}",
+                f"--screenshot={png_path}",
+                Path(html_path).as_uri(),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            if res.returncode == 0 and png_path and os.path.exists(png_path) and os.path.getsize(png_path) > 0:
+                return png_path
+            logger.warning("Edge hook banner render failed (rc=%s): %s", res.returncode, (res.stderr or "")[:200])
+        except Exception as exc:
+            logger.warning("Edge hook banner render failed (%s); falling back to ASS", exc)
+        finally:
+            if html_path and os.path.exists(html_path):
+                try:
+                    os.remove(html_path)
+                except OSError:
+                    pass
+            if profile_dir and os.path.exists(profile_dir):
+                shutil.rmtree(profile_dir, ignore_errors=True)
+
+        if png_path and os.path.exists(png_path):
+            try:
+                os.remove(png_path)
+            except OSError:
+                pass
+        return None
+
+    def probe_video(self, input_path: str) -> Dict[str, Any]:
+        """Get video metadata safely using ffprobe JSON output."""
+        cmd = [
+            self.ffprobe_path,
+            '-v', 'error',
+            '-show_entries', 'stream=codec_type,width,height,duration,r_frame_rate,codec_name:stream_tags=rotate:format=duration',
+            '-of', 'json',
+            input_path
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffprobe failed: {result.stderr}")
+
+        data = json.loads(result.stdout)
+        streams = data.get('streams') or []
+        stream = next((s for s in streams if s.get('codec_type') == 'video'), streams[0] if streams else {})
+        has_audio = any(s.get('codec_type') == 'audio' for s in streams)
+        fmt = data.get('format') or {}
+
+        fps_str = stream.get('r_frame_rate', '30/1')
+        try:
+            fps = float(Fraction(fps_str)) if fps_str and fps_str != '0/0' else 30.0
+        except (ValueError, ZeroDivisionError):
+            fps = 30.0
+
+        raw_dur = stream.get('duration') or fmt.get('duration') or 0
+        try:
+            duration = float(raw_dur)
+        except (TypeError, ValueError):
+            duration = 0.0
+
+        raw_rot = (stream.get('tags') or {}).get('rotate', 0)
+        try:
+            rotate = int(raw_rot)
+        except (TypeError, ValueError):
+            rotate = 0
+
+        return {
+            'width': int(stream.get('width', 0) or 0),
+            'height': int(stream.get('height', 0) or 0),
+            'duration': duration,
+            'fps': fps,
+            'codec': stream.get('codec_name', 'unknown'),
+            'rotate': rotate,
+            'has_audio': has_audio,
+        }
+
+    def _has_audio_stream(self, input_path: str) -> bool:
+        """Check if input media contains an audio stream."""
+        cmd = [
+            self.ffprobe_path,
+            '-v', 'error',
+            '-select_streams', 'a:0',
+            '-show_entries', 'stream=codec_type',
+            '-of', 'csv=p=0',
+            input_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        return result.returncode == 0 and bool(result.stdout.strip())
+
+    def has_facecam_track(self, input_path: str) -> bool:
+        """Check if video has multiple video tracks (potential facecam)."""
+        cmd = [
+            self.ffprobe_path,
+            '-v', 'error',
+            '-select_streams', 'v',
+            '-show_entries', 'stream=index,codec_name',
+            '-of', 'csv=p=0',
+            input_path
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            lines = [line for line in result.stdout.strip().split('\n') if line.strip()]
+            return len(lines) > 1
+        return False
+
+    @staticmethod
+    def _sample_gray_frames(source_path: str, start: float, duration: float) -> Optional[List[Any]]:
+        """Decode up to 3 grayscale frames once via OpenCV for vectorized UI-bar trimming."""
+        if duration <= 0:
+            return None
+        try:
+            import cv2
+        except ImportError:
+            return None
+
+        cap = cv2.VideoCapture(source_path)
+        if not cap.isOpened():
+            return None
+        try:
+            frames = []
+            for fraction in (0.15, 0.5, 0.85):
+                ts_ms = max(0.0, (float(start) + float(duration) * fraction) * 1000.0)
+                cap.set(cv2.CAP_PROP_POS_MSEC, ts_ms)
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if len(frame.shape) == 3 else frame
+                    frames.append(gray)
+            return frames if frames else None
+        except Exception:
+            return None
+        finally:
+            cap.release()
+
+    def _trim_black_ui_bars(
+        self,
+        source_path: str,
+        rect: Dict[str, int],
+        start: float,
+        duration: float,
+        gray_frames: Optional[List[Any]] = None,
+    ) -> Dict[str, int]:
+        """Exclude uniform black stream-UI bars from a crop rectangle."""
+        x, y, w, h = int(rect["x"]), int(rect["y"]), int(rect["w"]), int(rect["h"])
+        if w <= 1 or h <= 1 or duration <= 0:
+            return rect
+
+        threshold = 10
+
+        def largest_run(flags):
+            best_start, best_end = 0, -1
+            run_start = None
+            for index, flag in enumerate(flags + [False]):
+                if flag and run_start is None:
+                    run_start = index
+                elif not flag and run_start is not None:
+                    if index - 1 - run_start > best_end - best_start:
+                        best_start, best_end = run_start, index - 1
+                    run_start = None
+            return best_start, best_end
+
+        sampled = gray_frames if gray_frames is not None else self._sample_gray_frames(source_path, start, duration)
+        if sampled:
+            try:
+                import numpy as np
+                row_content = np.zeros(h, dtype=bool)
+                col_content = np.zeros(w, dtype=bool)
+                used = 0
+                for gframe in sampled:
+                    fh, fw = gframe.shape[:2]
+                    if y + h > fh or x + w > fw:
+                        continue
+                    crop = gframe[y:y + h, x:x + w]
+                    dark = crop <= threshold
+                    row_content |= (dark.mean(axis=1) < 0.92)
+                    col_content |= (dark.mean(axis=0) < 0.92)
+                    used += 1
+                if used > 0:
+                    top, bottom = largest_run(row_content.tolist())
+                    left, right = largest_run(col_content.tolist())
+                    new_w, new_h = right - left + 1, bottom - top + 1
+                    if new_w < w * 0.5 or new_h < h * 0.5:
+                        return rect
+                    new_w = max(2, new_w - (new_w % 2))
+                    new_h = max(2, new_h - (new_h % 2))
+                    if (left, top, new_w, new_h) == (0, 0, w, h):
+                        return rect
+                    trimmed = {"x": x + left, "y": y + top, "w": new_w, "h": new_h}
+                    logger.info("Trimmed black UI bars from %s to %s", rect, trimmed)
+                    return trimmed
+            except Exception as exc:
+                logger.debug("NumPy UI bar trim failed (%s); using ffmpeg fallback", exc)
+
+        frames = []
+        for fraction in (0.15, 0.5, 0.85):
+            timestamp = max(0.0, float(start) + float(duration) * fraction)
+            result = subprocess.run(
+                [
+                    self.ffmpeg_path, "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{timestamp:.3f}",
+                    "-i", source_path, "-frames:v", "1",
+                    "-vf", f"crop={w}:{h}:{x}:{y},format=gray",
+                    "-f", "rawvideo", "-",
+                ],
+                capture_output=True,
+            )
+            if result.returncode == 0 and len(result.stdout) == w * h:
+                frames.append(result.stdout)
+
+        if not frames:
+            return rect
+
+        # A row/column is content unless ALL sampled frames are >=92% pure near-black,
+        # so dark night/indoor gameplay scenes are never mistaken for black UI bars.
+        row_content = [False] * h
+        col_content = [False] * w
+        for data in frames:
+            for row in range(h):
+                if not row_content[row]:
+                    line = data[row * w:(row + 1) * w]
+                    dark = sum(1 for value in line if value <= threshold)
+                    if dark < w * 0.92:
+                        row_content[row] = True
+            for col in range(w):
+                if not col_content[col]:
+                    dark = sum(1 for row in range(h) if data[row * w + col] <= threshold)
+                    if dark < h * 0.92:
+                        col_content[col] = True
+
+        top, bottom = largest_run(row_content)
+        left, right = largest_run(col_content)
+        new_w, new_h = right - left + 1, bottom - top + 1
+        if new_w < w * 0.5 or new_h < h * 0.5:
+            return rect
+
+        # Ensure even dimensions for yuv420p
+        new_w = max(2, new_w - (new_w % 2))
+        new_h = max(2, new_h - (new_h % 2))
+        if (left, top, new_w, new_h) == (0, 0, w, h):
+            return rect
+
+        trimmed = {"x": x + left, "y": y + top, "w": new_w, "h": new_h}
+        logger.info("Trimmed black UI bars from %s to %s", rect, trimmed)
+        return trimmed
+
+    def _auto_gameplay_rect(
+        self,
+        source_w: int,
+        source_h: int,
+        facecam_crop: Optional[Dict[str, int]],
+    ) -> Dict[str, int]:
+        """Compute an automatic gameplay crop, excluding dedicated sidecam columns when safe."""
+        gx, gy, gw, gh = 0, 0, source_w, source_h
+        if facecam_crop and facecam_crop.get("w", 0) > 0 and facecam_crop.get("h", 0) > 0:
+            fx = int(facecam_crop["x"])
+            fw = int(facecam_crop["w"])
+            # If facecam hugs the left or right edge and excluding it still leaves >= 55% width
+            if fx <= source_w * 0.08 and (source_w - (fx + fw)) >= source_w * 0.55:
+                gx = fx + fw
+                gw = source_w - gx
+            elif (fx + fw) >= source_w * 0.92 and fx >= source_w * 0.55:
+                gx = 0
+                gw = fx
+        gw = max(2, gw - (gw % 2))
+        gh = max(2, gh - (gh % 2))
+        return {"x": gx, "y": gy, "w": gw, "h": gh}
+
+    @staticmethod
+    def _normalize_facecam_crop(
+        facecam_crop: Optional[Dict[str, int]],
+        source_w: int,
+        source_h: int,
+    ) -> Optional[Dict[str, int]]:
+        if not facecam_crop:
+            return None
+        x = max(0, int(facecam_crop.get("x", 0)))
+        y = max(0, int(facecam_crop.get("y", 0)))
+        w = int(facecam_crop.get("w", 0))
+        h = int(facecam_crop.get("h", 0))
+        if w <= 0 or h <= 0 or source_w <= 0 or source_h <= 0:
+            return None
+        w = min(w, source_w - x)
+        h = min(h, source_h - y)
+        w = w - (w % 2)
+        h = h - (h % 2)
+        if w < 16 or h < 16:
+            return None
+        return {"x": x, "y": y, "w": w, "h": h}
+
+    @staticmethod
+    def _set_process_paused(pid: int, pause: bool) -> bool:
+        """Suspend or resume an active FFmpeg child process on Windows without losing render progress."""
+        if os.name != "nt" or not pid:
+            return False
+        try:
+            import ctypes
+            PROCESS_SUSPEND_RESUME = 0x0800
+            kernel32 = ctypes.windll.kernel32
+            ntdll = ctypes.windll.ntdll
+            handle = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, int(pid))
+            if not handle:
+                return False
+            try:
+                status = (
+                    ntdll.NtSuspendProcess(handle)
+                    if pause else
+                    ntdll.NtResumeProcess(handle)
+                )
+                return status == 0
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+
+    def cut_video(
+        self,
+        input_path: str,
+        output_path: str,
+        start: float,
+        end: float,
+        config: ClipConfig,
+        facecam_path: Optional[str] = None,
+        hook_text: Optional[str] = None,
+        caption_ass_path: Optional[str] = None,
+        progress_callback=None,
+        facecam_crop: Optional[Dict[str, int]] = None,
+        gameplay_path: Optional[str] = None,
+        gameplay_start: float = 0.0,
+        src_info: Optional[Dict[str, Any]] = None,
+        cancel_check=None,
+        pause_check=None,
+        allow_kick_overlay: bool = True,
+    ) -> bool:
+        """Cut video segment and apply vertical 1080x1920 layout, facecam, subtitles, and hook banner."""
+        while pause_check and pause_check():
+            if cancel_check and cancel_check():
+                raise RuntimeError("Job cancelled by user")
+            time.sleep(0.25)
+        if cancel_check and cancel_check():
+            raise RuntimeError("Job cancelled by user")
+        duration = max(0.1, float(end) - float(start))
+        target_w, target_h = config.target_resolution
+
+        src_info = src_info or self.probe_video(input_path)
+        src_w, src_h = src_info["width"], src_info["height"]
+        if src_w <= 0 or src_h <= 0:
+            raise RuntimeError(f"Invalid video dimensions for {input_path}: {src_w}x{src_h}")
+
+        if facecam_crop is None and getattr(config, "facecam_crop_w", 0) > 0 and getattr(config, "facecam_crop_h", 0) > 0:
+            facecam_crop = {
+                "x": config.facecam_crop_x,
+                "y": config.facecam_crop_y,
+                "w": config.facecam_crop_w,
+                "h": config.facecam_crop_h,
+            }
+        norm_fc = self._normalize_facecam_crop(facecam_crop, src_w, src_h)
+        has_separate_fc = bool(facecam_path and os.path.exists(facecam_path))
+        has_external_gp = bool(gameplay_path and os.path.exists(gameplay_path))
+
+        layout = getattr(config, "layout_mode", None)
+        layout_val = layout.value if hasattr(layout, "value") else str(layout)
+
+        filters = []
+        # Decode a lead-in buffer before `start` so sparse-keyframe streams reach an I-frame
+        # before trimming BOTH video and audio identically at `lead` (prevents 0.5-1.6s audio delay).
+        seek_lead = min(max(0.0, float(start)), 10.0)
+        seek_in = max(0.0, float(start) - seek_lead)
+        read_dur = duration + seek_lead + 1.5
+        v_trim = f"trim=start={seek_lead:.3f}:duration={duration:.3f},setpts=PTS-STARTPTS"
+        has_audio = bool(src_info["has_audio"]) if "has_audio" in src_info else self._has_audio_stream(input_path)
+        input_args = ['-ss', f"{seek_in:.3f}", '-t', f"{read_dur:.3f}", '-i', input_path]
+        temp_files = []
+
+        main_gray = self._sample_gray_frames(input_path, start, duration)
+
+        if layout_val == 'split_50':
+            face_h = target_h // 2
+            game_h = target_h - face_h
+
+            if has_external_gp:
+                # Kick / custom gameplay mode: top 50% = streamer from input_path, bottom 50% = external gameplay clip
+                gp_info = self.probe_video(gameplay_path)
+                gp_w, gp_h = gp_info["width"], gp_info["height"]
+                gp_dur = float(gp_info.get("duration", 0) or 0)
+                if gp_w <= 0 or gp_h <= 0:
+                    raise RuntimeError(f"Invalid gameplay clip dimensions for {gameplay_path}: {gp_w}x{gp_h}")
+
+                out_fps = max(24, min(60, int(round(src_info.get("fps") or 30))))
+                if gp_dur >= duration + 0.25:
+                    gp_seek = max(0.0, min(float(gameplay_start), gp_dur - duration))
+                    gp_lead = min(gp_seek, 10.0)
+                    gp_seek_in = max(0.0, gp_seek - gp_lead)
+                    gp_read_dur = duration + gp_lead + 1.5
+                    input_args.extend(['-ss', f"{gp_seek_in:.3f}", '-t', f"{gp_read_dur:.3f}", '-i', gameplay_path])
+                    gp_trim = f"trim=start={gp_lead:.3f}:duration={duration:.3f},setpts=PTS-STARTPTS"
+                else:
+                    gp_seek = 0.0
+                    input_args.extend(['-stream_loop', '-1', '-t', f"{duration:.3f}", '-i', gameplay_path])
+                    gp_trim = "setpts=PTS-STARTPTS"
+
+                top_raw = norm_fc if norm_fc else {"x": 0, "y": 0, "w": src_w, "h": src_h}
+                fc_rect = self._trim_black_ui_bars(input_path, top_raw, start, duration, gray_frames=main_gray)
+                gp_rect = self._trim_black_ui_bars(
+                    gameplay_path, {"x": 0, "y": 0, "w": gp_w, "h": gp_h},
+                    gp_seek, min(duration, max(0.5, gp_dur - gp_seek)) if gp_dur > 0 else 1.0,
+                )
+
+                filters.append(
+                    f"[0:v]{v_trim},"
+                    f"crop={fc_rect['w']}:{fc_rect['h']}:{fc_rect['x']}:{fc_rect['y']},"
+                    f"scale={target_w}:{face_h}:force_original_aspect_ratio=increase,"
+                    f"crop={target_w}:{face_h},fps={out_fps},setsar=1[cam]"
+                )
+                filters.append(
+                    f"[1:v]{gp_trim},"
+                    f"crop={gp_rect['w']}:{gp_rect['h']}:{gp_rect['x']}:{gp_rect['y']},"
+                    f"scale={target_w}:{game_h}:force_original_aspect_ratio=increase,"
+                    f"crop={target_w}:{game_h},fps={out_fps},setsar=1[game]"
+                )
+            else:
+                if not has_separate_fc and not norm_fc:
+                    raise ValueError(
+                        "SPLIT_50 layout requires either an auto-detected/configured facecam crop or facecam_path."
+                    )
+                gp_rect = self._auto_gameplay_rect(src_w, src_h, norm_fc)
+                gp_rect = self._trim_black_ui_bars(input_path, gp_rect, start, duration, gray_frames=main_gray)
+
+                if has_separate_fc:
+                    input_args.extend(['-ss', f"{seek_in:.3f}", '-t', f"{read_dur:.3f}", '-i', facecam_path])
+                    filters.append(
+                        f"[1:v]{v_trim},"
+                        f"scale={target_w}:{face_h}:force_original_aspect_ratio=increase,"
+                        f"crop={target_w}:{face_h},setsar=1[cam]"
+                    )
+                    filters.append(
+                        f"[0:v]{v_trim},"
+                        f"crop={gp_rect['w']}:{gp_rect['h']}:{gp_rect['x']}:{gp_rect['y']},"
+                        f"scale={target_w}:{game_h}:force_original_aspect_ratio=increase,"
+                        f"crop={target_w}:{game_h},setsar=1[game]"
+                    )
+                else:
+                    fc_rect = self._trim_black_ui_bars(input_path, norm_fc, start, duration, gray_frames=main_gray)
+                    filters.append(f"[0:v]{v_trim},split=2[src_cam][src_game]")
+                    filters.append(
+                        f"[src_cam]crop={fc_rect['w']}:{fc_rect['h']}:{fc_rect['x']}:{fc_rect['y']},"
+                        f"scale={target_w}:{face_h}:force_original_aspect_ratio=increase,"
+                        f"crop={target_w}:{face_h},setsar=1[cam]"
+                    )
+                    filters.append(
+                        f"[src_game]crop={gp_rect['w']}:{gp_rect['h']}:{gp_rect['x']}:{gp_rect['y']},"
+                        f"scale={target_w}:{game_h}:force_original_aspect_ratio=increase,"
+                        f"crop={target_w}:{game_h},setsar=1[game]"
+                    )
+            filters.append("[cam][game]vstack=inputs=2,format=yuv420p[v_main]")
+            vlabel = '[v_main]'
+        else:
+            gp_rect = self._trim_black_ui_bars(
+                input_path, {"x": 0, "y": 0, "w": src_w, "h": src_h}, start, duration, gray_frames=main_gray
+            )
+            need_inline_fc = (not has_separate_fc) and (norm_fc is not None) and bool(getattr(config, "enable_facecam", False))
+            if need_inline_fc:
+                filters.append(f"[0:v]{v_trim},split=2[src_main][src_fc]")
+                main_in = "[src_main]"
+            else:
+                filters.append(f"[0:v]{v_trim}[src_main]")
+                main_in = "[src_main]"
+
+            if layout_val == 'background_fill':
+                filters.append(
+                    f"{main_in}crop={gp_rect['w']}:{gp_rect['h']}:{gp_rect['x']}:{gp_rect['y']},split=2[bg][fg];"
+                    f"[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
+                    f"crop={target_w}:{target_h},boxblur=20:5,setsar=1[bgblur];"
+                    f"[fg]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,setsar=1[fgfit];"
+                    f"[bgblur][fgfit]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v_main]"
+                )
+            else:
+                filters.append(
+                    f"{main_in}crop={gp_rect['w']}:{gp_rect['h']}:{gp_rect['x']}:{gp_rect['y']},"
+                    f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
+                    f"crop={target_w}:{target_h},setsar=1,format=yuv420p[v_main]"
+                )
+            vlabel = '[v_main]'
+
+            # Floating corner facecam overlay for non-split_50 modes
+            if has_separate_fc:
+                fc_info = self.probe_video(facecam_path)
+                fc_aspect = fc_info['width'] / fc_info['height'] if fc_info['height'] > 0 else 16 / 9
+                facecam_w = int(target_w * config.facecam_size_percent / 100)
+                facecam_h = max(2, int(facecam_w / fc_aspect))
+                border = 3
+                facecam_w_b = facecam_w + 2 * border
+                facecam_h_b = facecam_h + 2 * border
+                pos = self._get_facecam_position(config.facecam_position, target_w, target_h, facecam_w_b, facecam_h_b)
+                filters.append(
+                    f"[1:v]{v_trim},scale={facecam_w}:{facecam_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={facecam_w_b}:{facecam_h_b}:{border}:{border}:black,setsar=1[v_facecam]"
+                )
+                filters.append(f"{vlabel}[v_facecam]overlay={pos['x']}:{pos['y']}[v_fc]")
+                vlabel = '[v_fc]'
+                input_args.extend(['-ss', f"{seek_in:.3f}", '-t', f"{read_dur:.3f}", '-i', facecam_path])
+            elif need_inline_fc and norm_fc:
+                fc_aspect = norm_fc["w"] / max(1, norm_fc["h"])
+                facecam_w = int(target_w * config.facecam_size_percent / 100)
+                facecam_h = max(2, int(facecam_w / fc_aspect))
+                border = 3
+                facecam_w_b = facecam_w + 2 * border
+                facecam_h_b = facecam_h + 2 * border
+                pos = self._get_facecam_position(config.facecam_position, target_w, target_h, facecam_w_b, facecam_h_b)
+                filters.append(
+                    f"[src_fc]crop={norm_fc['w']}:{norm_fc['h']}:{norm_fc['x']}:{norm_fc['y']},"
+                    f"scale={facecam_w}:{facecam_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={facecam_w_b}:{facecam_h_b}:{border}:{border}:black,setsar=1[v_facecam]"
+                )
+                filters.append(f"{vlabel}[v_facecam]overlay={pos['x']}:{pos['y']}[v_fc]")
+                vlabel = '[v_fc]'
+
+        # Speech subtitles via ASS (when enabled)
+        if caption_ass_path and os.path.exists(caption_ass_path):
+            ass_path = caption_ass_path.replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
+            filters.append(f"{vlabel}subtitles='{ass_path}'[v_cap]")
+            vlabel = '[v_cap]'
+
+        # Contextual hook banner: render RGBA PNG via Edge for original full-color emojis + rounded corners,
+        # falling back cleanly to ASS subtitles if Edge is unavailable.
+        hook_bottom_y: Optional[int] = None
+        if hook_text and hook_text.strip():
+            fs = int(getattr(config, 'caption_font_size', 44))
+            vy = float(getattr(config, 'caption_vertical_position', 0.5))
+            vx = float(getattr(config, 'caption_horizontal_position', 0.5))
+            width_pct = float(getattr(config, 'caption_width_percent', 80.0))
+            opacity = float(getattr(config, 'caption_bg_opacity', 0.9))
+            padding = int(getattr(config, 'caption_corner_radius', 18))
+            dur = float(getattr(config, 'caption_duration', 60.0))
+            theme = str(getattr(config, 'hook_theme', 'light') or 'light').lower()
+            end_t = duration if dur <= 0 else min(duration, dur)
+            temp_dir = Path(r"D:\V AI\backend\temp")
+
+            hook_png = self._render_hook_png(
+                hook_text=hook_text,
+                target_w=target_w,
+                target_h=target_h,
+                fs=fs,
+                vx=vx,
+                vy=vy,
+                width_pct=width_pct,
+                opacity=opacity,
+                radius=padding,
+                temp_dir=temp_dir,
+                theme=theme,
+            )
+            if hook_png:
+                try:
+                    import cv2
+                    import numpy as np
+                    hook_rgba = cv2.imread(hook_png, cv2.IMREAD_UNCHANGED)
+                    if hook_rgba is not None and hook_rgba.ndim == 3 and hook_rgba.shape[2] == 4:
+                        solid_ys = np.where(hook_rgba[:, :, 3] > 40)[0]
+                        if len(solid_ys):
+                            hook_bottom_y = int(solid_ys.max())
+                except Exception:
+                    pass
+                temp_files.append(hook_png)
+                hook_idx = sum(1 for arg in input_args if arg == '-i')
+                input_args.extend(['-i', hook_png])
+                filters.append(
+                    f"[{hook_idx}:v]format=rgba[hook_rgba];"
+                    f"{vlabel}[hook_rgba]overlay=0:0:enable='between(t,0,{end_t:.3f})'[v_hook]"
+                )
+                vlabel = '[v_hook]'
+            else:
+                max_chars = max(14, int((target_w * (width_pct / 100.0)) / max(10.0, fs * 0.56)))
+                wrapped_lines = textwrap.wrap(
+                    hook_text.replace("\n", " ").strip(), width=max_chars, break_long_words=True
+                )
+                esc_lines = [
+                    line.replace('\\', '\\\\').replace('{', '\\{').replace('}', '\\}')
+                    for line in wrapped_lines
+                ]
+                hook_ass_text = r'\N'.join(esc_lines)
+
+                ass_alpha = round((1.0 - max(0.0, min(1.0, opacity))) * 255)
+                px = max(120, min(target_w - 120, int(target_w * vx)))
+                py = max(80, min(target_h - 80, int(target_h * vy)))
+                hook_bottom_y = min(
+                    target_h - 160,
+                    int(py + (len(wrapped_lines) * fs * 1.28) / 2 + padding),
+                )
+                eh = int(end_t // 3600)
+                em = int((end_t % 3600) // 60)
+                es = end_t % 60
+                end_str = f"{eh}:{em:02d}:{es:05.2f}"
+
+                ass_fg = "&H00FFFFFF" if theme == "dark" else "&H00000000"
+                ass_bg = f"&H{ass_alpha:02X}1D100B" if theme == "dark" else f"&H{ass_alpha:02X}FFFFFF"
+
+                ass_content = (
+                    "[Script Info]\n"
+                    "Title: VAI Hook\n"
+                    "ScriptType: v4.00+\n"
+                    f"PlayResX: {target_w}\n"
+                    f"PlayResY: {target_h}\n\n"
+                    "[V4+ Styles]\n"
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+                    "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+                    "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                    f"Style: Hook,Arial,{fs},{ass_fg},&H000000FF,{ass_bg},{ass_bg},"
+                    f"-1,0,0,0,100,100,0,0,3,{padding},0,5,40,40,40,1\n\n"
+                    "[Events]\n"
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                    f"Dialogue: 0,0:00:00.00,{end_str},Hook,,0,0,0,,{{\\pos({px},{py})}}{hook_ass_text}\n"
+                )
+
+                temp_dir.mkdir(parents=True, exist_ok=True)
+                fd, tf_path = tempfile.mkstemp(prefix="hook_", suffix=".ass", dir=str(temp_dir))
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    f.write(ass_content)
+                temp_files.append(tf_path)
+                ass_hook_path = tf_path.replace('\\', '/').replace(':', '\\:').replace("'", "\\'")
+
+                filters.append(f"{vlabel}subtitles='{ass_hook_path}'[v_hook]")
+                vlabel = '[v_hook]'
+
+        kick_slug = normalize_kick_streamer_overlay(getattr(config, 'kick_streamer_overlay', None))
+        if allow_kick_overlay and kick_slug:
+            layer_file = KICK_LAYERS_DIR / f"{kick_slug}.png"
+            if layer_file.exists():
+                import cv2
+                layer_img = cv2.imread(str(layer_file), cv2.IMREAD_UNCHANGED)
+                if layer_img is not None:
+                    orig_h, orig_w = layer_img.shape[:2]
+                    crop_lr = 14 if orig_w > 120 else 0
+                    eff_w = max(1, orig_w - (crop_lr * 2))
+                    scaled_w = target_w
+                    scaled_h = max(24, int(round(orig_h * (scaled_w / eff_w))))
+                    if hook_bottom_y is not None:
+                        gap = max(22, int(target_h * 0.012))
+                        base_y = hook_bottom_y + gap
+                    else:
+                        vy = float(getattr(config, 'caption_vertical_position', 0.5))
+                        base_y = int(target_h * vy) + 14
+                    kick_x = 0
+                    kick_y = max(20, min(target_h - scaled_h - 20, base_y))
+                    kick_idx = sum(1 for arg in input_args if arg == '-i')
+                    input_args.extend(['-i', str(layer_file)])
+                    crop_expr = f",crop={eff_w}:{orig_h}:{crop_lr}:0" if crop_lr else ""
+                    scale_expr = (
+                        f",scale={scaled_w}:{scaled_h}:flags=lanczos"
+                        if (scaled_w != eff_w or scaled_h != orig_h) else ""
+                    )
+                    filters.append(
+                        f"[{kick_idx}:v]format=rgba{crop_expr}{scale_expr}[kick_rgba];"
+                        f"{vlabel}[kick_rgba]overlay={kick_x}:{kick_y}:eof_action=repeat[v_kick]"
+                    )
+                    vlabel = '[v_kick]'
+
+        if getattr(config, 'enable_live_indicator', False):
+            filters.append(
+                f"{vlabel}drawtext=text='LIVE':fontfile='C\\:/Windows/Fonts/arialbd.ttf':"
+                f"fontsize=28:fontcolor=red:borderw=2:bordercolor=black:"
+                f"x=20:y=20[v_live]"
+            )
+            vlabel = '[v_live]'
+
+        if getattr(config, "color_pop", False):
+            filters.append(f"{vlabel}eq=contrast=1.04:saturation=1.08[v_out]")
+        else:
+            filters.append(f"{vlabel}null[v_out]")
+
+        if has_audio:
+            audio_chain = f"[0:a]atrim=start={seek_lead:.3f}:duration={duration:.3f},asetpts=PTS-STARTPTS"
+            if getattr(config, "normalize_audio", True):
+                audio_chain += ",loudnorm=I=-14:TP=-1.5:LRA=11"
+            filters.append(f"{audio_chain}[a_out]")
+        filter_complex = ';'.join(filters)
+
+        output_dir = os.path.dirname(output_path) or "."
+        os.makedirs(output_dir, exist_ok=True)
+        fd, nvenc_path = tempfile.mkstemp(prefix=f"{Path(output_path).stem}_nvenc_", suffix=".mp4", dir=output_dir)
+        os.close(fd)
+        fd, cpu_path = tempfile.mkstemp(prefix=f"{Path(output_path).stem}_cpu_", suffix=".mp4", dir=output_dir)
+        os.close(fd)
+
+        quality_high = getattr(config, "render_quality", "fast") == "high"
+        nvenc_cq = '19' if quality_high else '23'
+        nvenc_bv = '8M' if quality_high else '5M'
+        nvenc_max = '12M' if quality_high else '8M'
+        nvenc_buf = '16M' if quality_high else '10M'
+        cpu_crf = '19' if quality_high else '23'
+
+        def run_ffmpeg_cmd(cmd_args: List[str]):
+            if cancel_check is None and pause_check is None:
+                return subprocess.run(cmd_args, capture_output=True, text=True)
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_file:
+                proc = subprocess.Popen(
+                    cmd_args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                )
+                is_suspended = False
+                try:
+                    while proc.poll() is None:
+                        if cancel_check and cancel_check():
+                            if is_suspended:
+                                self._set_process_paused(proc.pid, False)
+                                is_suspended = False
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                            raise RuntimeError("Job cancelled by user")
+                        want_pause = bool(pause_check and pause_check())
+                        if want_pause and not is_suspended:
+                            if self._set_process_paused(proc.pid, True):
+                                is_suspended = True
+                        elif not want_pause and is_suspended:
+                            self._set_process_paused(proc.pid, False)
+                            is_suspended = False
+                        if is_suspended:
+                            time.sleep(0.25)
+                            continue
+                        try:
+                            proc.wait(timeout=0.25)
+                        except subprocess.TimeoutExpired:
+                            continue
+                except BaseException:
+                    if is_suspended:
+                        self._set_process_paused(proc.pid, False)
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    raise
+                err_file.seek(0)
+                err = err_file.read()[-4000:]
+                return subprocess.CompletedProcess(cmd_args, proc.returncode, "", err)
+
+        audio_map = ['-map', '[a_out]', '-c:a', 'aac', '-b:a', '128k'] if has_audio else ['-an']
+        command_base = [
+            self.ffmpeg_path, '-y', '-nostdin', '-filter_complex_threads', '2',
+            *input_args,
+            '-filter_complex', filter_complex, '-map', '[v_out]', *audio_map,
+            '-pix_fmt', 'yuv420p',
+            '-shortest', '-movflags', '+faststart',
+        ]
+        try:
+            nvenc_command = [
+                *command_base, '-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr',
+                '-cq', nvenc_cq, '-b:v', nvenc_bv, '-maxrate', nvenc_max, '-bufsize', nvenc_buf,
+                nvenc_path,
+            ]
+            nvenc_result = run_ffmpeg_cmd(nvenc_command)
+            if nvenc_result.returncode == 0 and os.path.isfile(nvenc_path) and os.path.getsize(nvenc_path) > 0:
+                os.replace(nvenc_path, output_path)
+                return True
+
+            nvenc_error = (nvenc_result.stderr or "NVENC produced no usable output")[-2000:]
+            logger.warning("NVENC clip render failed; retrying with CPU encoder: %s", nvenc_error)
+            if progress_callback:
+                progress_callback(0.9, "cutting", "GPU encoding failed; retrying with CPU encoding...")
+
+            cpu_command = [
+                *command_base, '-c:v', 'libx264', '-preset', 'medium', '-crf', cpu_crf,
+                '-threads:v', '4', cpu_path,
+            ]
+            cpu_result = run_ffmpeg_cmd(cpu_command)
+            if cpu_result.returncode != 0 or not os.path.isfile(cpu_path) or os.path.getsize(cpu_path) == 0:
+                logger.error("CPU clip render fallback failed: %s", (cpu_result.stderr or "no output")[-2000:])
+                return False
+
+            os.replace(cpu_path, output_path)
+            logger.info("CPU encoding fallback completed for %s", output_path)
+            return True
+        finally:
+            for attempt_path in (nvenc_path, cpu_path, *temp_files):
+                try:
+                    if attempt_path and os.path.exists(attempt_path):
+                        os.remove(attempt_path)
+                except OSError:
+                    logger.warning("Could not remove temporary file %s", attempt_path)
+
+    def _get_facecam_position(
+        self,
+        position: FacecamPosition,
+        target_w: int,
+        target_h: int,
+        facecam_w: int,
+        facecam_h: int,
+    ) -> Dict[str, int]:
+        margin = 20
+        positions = {
+            FacecamPosition.TOP_RIGHT: {'x': target_w - facecam_w - margin, 'y': margin},
+            FacecamPosition.TOP_LEFT: {'x': margin, 'y': margin},
+            FacecamPosition.BOTTOM_RIGHT: {'x': target_w - facecam_w - margin, 'y': target_h - facecam_h - margin},
+            FacecamPosition.BOTTOM_LEFT: {'x': margin, 'y': target_h - facecam_h - margin},
+        }
+        return positions.get(position, positions[FacecamPosition.TOP_RIGHT])
+
+    def extract_audio(self, input_path: str, output_path: str, start: float = 0, end: float = None) -> bool:
+        """Extract speech-focused 16kHz stereo WAV for transcription (keeps L/R center separation, leaves clip audio untouched)."""
+        cmd = [
+            self.ffmpeg_path, '-y',
+            '-ss', str(start),
+            '-i', input_path,
+            '-vn',
+            '-af', 'highpass=f=120,lowpass=f=4800',
+            '-acodec', 'pcm_s16le',
+            '-ar', '16000',
+            '-ac', '2',
+        ]
+        if end is not None and end > start:
+            cmd.extend(['-t', str(end - start)])
+        cmd.append(output_path)
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        return result.returncode == 0 and os.path.exists(output_path)
