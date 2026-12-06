@@ -9,6 +9,7 @@ import urllib.request
 from typing import Dict, List, Optional
 
 from backend.models.schemas import Moment
+from backend.paths import FFMPEG_PATH
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ class MomentDetector:
         source_path: str,
         start_offset: float = 0.0,
         end_offset: Optional[float] = None,
-        ffmpeg_path: str = r"D:\V AI\tools\ffmpeg\bin\ffmpeg.exe",
+        ffmpeg_path: str = FFMPEG_PATH,
     ) -> List[float]:
         """Scan 1-second RMS audio energy via FFmpeg pipe to detect sudden screams/loud reactions."""
         if not os.path.isfile(ffmpeg_path):

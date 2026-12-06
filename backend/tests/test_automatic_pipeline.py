@@ -1472,6 +1472,127 @@ class TestAutomaticPipeline(unittest.TestCase):
                 assembler._create_single_clip(job_local, m, 0, src, [])
             self.assertEqual(seen_allow, [False, True, True])
 
+    def test_16_auth_client_and_device_gate(self):
+        """Verify Supabase AuthClient login, device lock, token refresh, and create_job auth enforcement."""
+        import asyncio
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from backend.main import create_job
+        from backend.services.auth_client import AuthClient, get_device_id
+
+        dev_id = get_device_id()
+        self.assertTrue(dev_id.startswith("win_") and len(dev_id) == 28)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_file = Path(tmp) / "auth_session.json"
+            client = AuthClient(session_path=sess_file)
+
+            unauth = client.get_session_status(force_remote=True)
+            self.assertFalse(unauth["authenticated"])
+            self.assertFalse(unauth["allowed"])
+
+            # Mock Supabase login + device approval RPC
+            def fake_http(path, method="GET", body=None, bearer=None, prefer=None):
+                if "grant_type=password" in path:
+                    return 200, {
+                        "access_token": "tok_admin_1",
+                        "refresh_token": "rt_admin_1",
+                        "expires_in": 3600,
+                        "user": {"id": "uid-1", "email": body["email"]},
+                    }
+                if "verify_and_register_device" in path:
+                    self.assertEqual(body["p_device_id"], dev_id)
+                    return 200, {
+                        "allowed": True,
+                        "role": "admin",
+                        "email": "admin@test.com",
+                        "expires_at": None,
+                    }
+                if path.startswith("/rest/v1/app_users"):
+                    return 200, [{"id": "u2", "email": "friend@test.com", "is_active": True}]
+                return 200, {}
+
+            with patch.object(client, "_http", side_effect=fake_http):
+                res = client.login("admin@test.com", "secret123")
+                self.assertTrue(res["authenticated"])
+                self.assertTrue(res["allowed"])
+                self.assertEqual(res["role"], "admin")
+                self.assertTrue(sess_file.exists())
+
+                status = client.get_session_status(force_remote=True)
+                self.assertTrue(status["allowed"])
+                self.assertEqual(status["email"], "admin@test.com")
+                users = client.admin_list_users()
+                self.assertEqual(len(users), 1)
+
+            # Denied device / disabled friend fails login cleanly and does not save session
+            client.logout()
+            self.assertFalse(sess_file.exists())
+
+            def fake_denied(path, method="GET", body=None, bearer=None, prefer=None):
+                if "grant_type=password" in path:
+                    return 200, {
+                        "access_token": "tok_f",
+                        "refresh_token": "rt_f",
+                        "expires_in": 3600,
+                        "user": {"id": "uid-2", "email": "friend@test.com"},
+                    }
+                return 200, {"allowed": False, "reason": "Access disabled by Admin"}
+
+            with patch.object(client, "_http", side_effect=fake_denied):
+                with self.assertRaises(PermissionError) as ctx:
+                    client.login("friend@test.com", "pass123")
+                self.assertIn("disabled", str(ctx.exception).lower())
+            self.assertFalse(sess_file.exists())
+
+            # Verify create_job rejects unauthenticated calls with HTTP 401
+            async def run_blocked_job():
+                from starlette.datastructures import Headers
+                from fastapi import BackgroundTasks
+                with patch("backend.main.auth_client", client):
+                    await create_job(
+                        background_tasks=BackgroundTasks(),
+                        source_type=VideoSourceType.LOCAL,
+                        file_path="dummy.mp4",
+                    )
+
+            with self.assertRaises(HTTPException) as http_ctx:
+                asyncio.run(run_blocked_job())
+            self.assertEqual(http_ctx.exception.status_code, 401)
+
+    def test_17_heavy_job_semaphore_serializes_concurrent_runs(self):
+        """Verify _get_heavy_job_semaphore serializes queued batch jobs 1-at-a-time across loops."""
+        import asyncio
+        from backend.main import _get_heavy_job_semaphore
+
+        active = 0
+        max_active = 0
+        order: list[str] = []
+
+        async def simulated_heavy_job(label: str):
+            nonlocal active, max_active
+            async with _get_heavy_job_semaphore():
+                active += 1
+                max_active = max(max_active, active)
+                order.append(f"start:{label}")
+                await asyncio.sleep(0.02)
+                order.append(f"end:{label}")
+                active -= 1
+
+        async def run_batch():
+            await asyncio.gather(*(simulated_heavy_job(f"v{i}") for i in range(4)))
+
+        asyncio.run(run_batch())
+        self.assertEqual(max_active, 1)
+        self.assertEqual(len(order), 8)
+        for idx in range(0, 8, 2):
+            self.assertTrue(order[idx].startswith("start:"))
+            self.assertEqual(order[idx + 1], "end:" + order[idx].split(":", 1)[1])
+
+        # Second distinct event loop gets a fresh Semaphore without loop-binding errors
+        asyncio.run(run_batch())
+        self.assertEqual(max_active, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

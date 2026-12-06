@@ -11,6 +11,7 @@ import {
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
 
@@ -79,8 +80,39 @@ const resolvePythonExecutable = (): string => {
   return 'python';
 };
 
+const resolveCompiledBackendExe = (): string | null => {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'engine', 'velocity_engine.exe'),
+    path.join(path.dirname(process.execPath), 'engine', 'velocity_engine.exe'),
+    path.join(
+      path.dirname(process.execPath),
+      'resources',
+      'engine',
+      'velocity_engine.exe',
+    ),
+  ];
+  for (const exe of candidates) {
+    if (exe && fs.existsSync(exe)) {
+      return exe;
+    }
+  }
+  return null;
+};
+
 const ensureBackendRunning = async () => {
   if (ownedBackendProcess || (await isBackendAlive())) {
+    return;
+  }
+  const compiledExe = resolveCompiledBackendExe();
+  if (compiledExe) {
+    ownedBackendProcess = spawn(compiledExe, [], {
+      cwd: path.dirname(compiledExe),
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    ownedBackendProcess.on('exit', () => {
+      ownedBackendProcess = null;
+    });
     return;
   }
   const projectRoot = resolveProjectRoot();
@@ -220,8 +252,8 @@ app.whenReady().then(() => {
   ipcMain.handle('dialog:pick-source-video', async () => {
     const win = BrowserWindow.getFocusedWindow() ?? undefined;
     const result = await dialog.showOpenDialog(win as BrowserWindow, {
-      title: 'Select Stream Recording',
-      properties: ['openFile'],
+      title: 'Select Up to 20 Stream Recordings',
+      properties: ['openFile', 'multiSelections'],
       filters: [
         {
           name: 'Videos',
@@ -230,9 +262,7 @@ app.whenReady().then(() => {
         { name: 'All Files', extensions: ['*'] },
       ],
     });
-    return result.canceled || result.filePaths.length === 0
-      ? null
-      : result.filePaths[0];
+    return result.canceled ? [] : result.filePaths.slice(0, 20);
   });
 
   ipcMain.handle('dialog:pick-gameplay-files', async () => {
@@ -283,6 +313,126 @@ app.whenReady().then(() => {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     return { alive: await isBackendAlive() };
+  });
+
+  ipcMain.handle('app:install-update', async () => {
+    const win = BrowserWindow.getFocusedWindow() ?? undefined;
+    const result = await dialog.showOpenDialog(win as BrowserWindow, {
+      title: 'Select VELOCITY AI Update File (.exe or .zip)',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Update Package (.exe, .zip)', extensions: ['exe', 'zip'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { ok: false, canceled: true, error: null };
+    }
+
+    const pickedPath = result.filePaths[0];
+    const ext = path.extname(pickedPath).toLowerCase();
+    if (ext !== '.exe' && ext !== '.zip') {
+      return {
+        ok: false,
+        canceled: false,
+        error: 'Please select a .exe installer or .zip update file.',
+      };
+    }
+
+    const exeDir = path.dirname(process.execPath);
+    const isPackagedExe =
+      path.basename(process.execPath).toLowerCase() === 'velocity ai.exe' &&
+      fs.existsSync(path.join(exeDir, 'VELOCITY AI.exe'));
+    const psEscape = (val: string) => val.replace(/'/g, "''");
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const psPath = path.join(os.tmpdir(), `velocity_update_${stamp}.ps1`);
+    const extractDir = path.join(os.tmpdir(), `velocity_update_ext_${stamp}`);
+
+    const psLines = [
+      `$ErrorActionPreference = 'Stop'`,
+      `$updateFile = '${psEscape(pickedPath)}'`,
+      `$appDir = '${psEscape(isPackagedExe ? exeDir : '')}'`,
+      `$extractDir = '${psEscape(extractDir)}'`,
+      `Start-Sleep -Milliseconds 1400`,
+      `Get-Process -Name 'velocity_engine' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue`,
+      `Get-Process -Name 'VELOCITY AI' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue`,
+      `Start-Sleep -Milliseconds 500`,
+      `try {`,
+      `  if ($updateFile.ToLower().EndsWith('.exe')) {`,
+      `    Start-Process -FilePath $updateFile`,
+      `  } else {`,
+      `    Add-Type -AssemblyName System.IO.Compression.FileSystem`,
+      `    New-Item -ItemType Directory -Force -Path $extractDir | Out-Null`,
+      `    $normRoot = ([System.IO.Path]::GetFullPath($extractDir)).TrimEnd('\\') + '\\'`,
+      `    $zip = [System.IO.Compression.ZipFile]::OpenRead($updateFile)`,
+      `    try {`,
+      `      foreach ($entry in $zip.Entries) {`,
+      `        $destFull = [System.IO.Path]::GetFullPath((Join-Path $extractDir $entry.FullName))`,
+      `        if (-not $destFull.StartsWith($normRoot, [System.StringComparison]::OrdinalIgnoreCase)) {`,
+      `          throw "Unsafe path inside zip: $($entry.FullName)"`,
+      `        }`,
+      `      }`,
+      `    } finally { $zip.Dispose() }`,
+      `    Expand-Archive -LiteralPath $updateFile -DestinationPath $extractDir -Force`,
+      `    $setupExe = Get-ChildItem -Path $extractDir -Filter '*.exe' -Recurse | Where-Object { $_.Name -match 'setup' -or ($_.Name -ne 'VELOCITY AI.exe' -and $_.Name -ne 'velocity_engine.exe') } | Select-Object -First 1`,
+      `    if ($setupExe) {`,
+      `      Start-Process -FilePath $setupExe.FullName -Wait`,
+      `    } else {`,
+      `      $appExe = Get-ChildItem -Path $extractDir -Filter 'VELOCITY AI.exe' -Recurse | Select-Object -First 1`,
+      `      $engExe = Get-ChildItem -Path $extractDir -Filter 'velocity_engine.exe' -Recurse | Select-Object -First 1`,
+      `      $srcRoot = $null`,
+      `      if ($appExe) { $srcRoot = $appExe.DirectoryName }`,
+      `      elseif ($engExe -and $engExe.Directory.Name -eq 'engine' -and $engExe.Directory.Parent.Name -eq 'resources') { $srcRoot = $engExe.Directory.Parent.Parent.FullName }`,
+      `      elseif (Test-Path (Join-Path $extractDir 'resources')) { $srcRoot = $extractDir }`,
+      `      if (-not $appDir) {`,
+      `        Add-Type -AssemblyName PresentationFramework`,
+      `        [System.Windows.MessageBox]::Show('To update your dev copy, please run VELOCITY_AI_Setup.exe instead.', 'VELOCITY AI Update') | Out-Null`,
+      `      } elseif ($srcRoot) {`,
+      `        Copy-Item -Path (Join-Path $srcRoot '*') -Destination $appDir -Recurse -Force`,
+      `        $targetExe = Join-Path $appDir 'VELOCITY AI.exe'`,
+      `        if (Test-Path $targetExe) { Start-Process -FilePath $targetExe }`,
+      `      } elseif ($engExe) {`,
+      `        $engTarget = Join-Path $appDir 'resources\\engine'`,
+      `        New-Item -ItemType Directory -Force -Path $engTarget | Out-Null`,
+      `        Copy-Item -Path (Join-Path $engExe.DirectoryName '*') -Destination $engTarget -Recurse -Force`,
+      `        $targetExe = Join-Path $appDir 'VELOCITY AI.exe'`,
+      `        if (Test-Path $targetExe) { Start-Process -FilePath $targetExe }`,
+      `      } else {`,
+      `        Add-Type -AssemblyName PresentationFramework`,
+      `        [System.Windows.MessageBox]::Show('No VELOCITY AI setup or app files were found inside the selected .zip file.', 'VELOCITY AI Update') | Out-Null`,
+      `      }`,
+      `    }`,
+      `  }`,
+      `} catch {`,
+      `  Add-Type -AssemblyName PresentationFramework`,
+      `  [System.Windows.MessageBox]::Show("Update failed: $($_.Exception.Message)", 'VELOCITY AI Update') | Out-Null`,
+      `} finally {`,
+      `  Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue`,
+      `  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue`,
+      `}`,
+    ];
+
+    fs.writeFileSync(psPath, psLines.join('\r\n'), 'utf-8');
+    const updater = spawn(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-File',
+        psPath,
+      ],
+      { detached: true, windowsHide: true, stdio: 'ignore' },
+    );
+    updater.unref();
+
+    stopOwnedBackend();
+    setTimeout(() => {
+      app.quit();
+    }, 250);
+    return { ok: true, canceled: false, error: null };
   });
 
   ipcMain.handle(

@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 import yt_dlp
 
 from backend.models.schemas import ClipJob, VideoSourceType
+from backend.paths import FFMPEG_PATH, FFPROBE_PATH, TEMP_DIR
 from backend.services.media_cache import (
     MediaCache,
     canonical_url_key,
@@ -26,11 +27,11 @@ _HD_VIDEO_FORMAT = 'bestvideo[height=1080]+bestaudio/bestvideo[height<=1080]+bes
 
 
 class VideoDownloader:
-    def __init__(self, output_dir: str = r"D:\V AI\backend\temp", cache: Optional[MediaCache] = None):
+    def __init__(self, output_dir: str | Path = TEMP_DIR, cache: Optional[MediaCache] = None):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.ffmpeg_path = r"D:\V AI\tools\ffmpeg\bin\ffmpeg.exe"
-        self.ffprobe_path = self.ffmpeg_path.replace('ffmpeg.exe', 'ffprobe.exe')
+        self.ffmpeg_path = FFMPEG_PATH
+        self.ffprobe_path = FFPROBE_PATH
         self.cache = cache or MediaCache()
 
     def download(self, job: ClipJob, progress_callback=None, cancel_check=None, pause_check=None) -> str:

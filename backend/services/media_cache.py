@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
+from backend.paths import CACHE_DIR as DEFAULT_CACHE_DIR
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_CACHE_DIR = Path(r"D:\V AI\backend\cache")
 MAX_CACHED_VIDEOS = 3
 MAX_CACHED_VIDEO_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
 MAX_CACHED_META_SETS = 30

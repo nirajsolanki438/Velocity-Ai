@@ -20,11 +20,11 @@ from backend.services.media_cache import (
     extract_streamer_from_url,
     file_cache_key,
 )
+from backend.paths import GAMEPLAY_POOL_DIR, OUTPUT_DIR, TEMP_DIR
 from backend.services.transcriber import Transcriber
 from backend.services.video_processor import VideoProcessor
 
 logger = logging.getLogger(__name__)
-GAMEPLAY_POOL_DIR = Path(r"D:\V AI\backend\gameplay_pool")
 SUPPORTED_VIDEO_EXTS = {'.mp4', '.mkv', '.mov', '.webm', '.flv', '.avi'}
 SUPPORTED_AUDIO_EXTS = {'.m4a', '.mp3', '.aac', '.opus', '.ogg', '.wav', '.flac', '.weba'}
 
@@ -69,8 +69,8 @@ _MASKED_PROFANITY_RE = re.compile(r"\b[a-zA-Z]\*{2,}(?:[a-zA-Z]+)?(?!\w)")
 class ClipAssembler:
     def __init__(
         self,
-        output_dir: str = r"D:\V AI\backend\output",
-        temp_dir: str = r"D:\V AI\backend\temp",
+        output_dir: str | Path = OUTPUT_DIR,
+        temp_dir: str | Path = TEMP_DIR,
         cache: Optional[MediaCache] = None,
     ):
         self.output_dir = Path(output_dir)

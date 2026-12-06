@@ -65,6 +65,41 @@ interface GameplayPoolItem {
   size_bytes: number;
 }
 
+interface LocalVideoItem {
+  id: string;
+  name: string;
+  path?: string;
+  file?: File;
+  size?: number;
+}
+
+const MAX_LOCAL_VIDEOS = 20;
+
+interface AuthStatus {
+  checked: boolean;
+  authenticated: boolean;
+  allowed: boolean;
+  user_id?: string | null;
+  email?: string | null;
+  role?: string | null;
+  expires_at?: string | null;
+  device_id?: string | null;
+  offline?: boolean;
+  error?: string | null;
+}
+
+interface AdminUserRow {
+  id: string;
+  email: string;
+  role: string;
+  is_active: boolean;
+  max_devices: number;
+  device_ids: string[];
+  expires_at?: string | null;
+  last_seen_at?: string | null;
+  created_at?: string | null;
+}
+
 const PREFS_STORAGE_KEY = 'velocity_studio_prefs_v2';
 
 const KICK_STREAMER_LAYERS = [
@@ -157,8 +192,7 @@ export default function App() {
   const p0 = initialPrefs.current;
 
   const [sourceType, setSourceType] = useState<'local' | 'url'>('local');
-  const [file, setFile] = useState<File | null>(null);
-  const [localFilePath, setLocalFilePath] = useState<string | null>(null);
+  const [localVideos, setLocalVideos] = useState<LocalVideoItem[]>([]);
   const [url, setUrl] = useState('');
   const [clipRangeStartSec, setClipRangeStartSec] = useState<number | null>(
     null,
@@ -253,7 +287,10 @@ export default function App() {
     useState<string>('lospollostv');
 
   useEffect(() => {
-    const low = (localFilePath || file?.name || '').toLowerCase();
+    const low = localVideos
+      .map((v) => v.path || v.name || '')
+      .join(' ')
+      .toLowerCase();
     if (!low) return;
     if (low.includes('lospollostv') || low.includes('lospollos')) {
       setLocalKickLayerStreamer('lospollostv');
@@ -264,7 +301,7 @@ export default function App() {
     } else if (low.includes('adinross') || /\badin\b/.test(low)) {
       setLocalKickLayerStreamer('adinross');
     }
-  }, [localFilePath, file]);
+  }, [localVideos]);
   const [gameplayFolder, setGameplayFolder] = useState('');
   const [gameplayPool, setGameplayPool] = useState<GameplayPoolItem[]>([]);
   const [selectedGameplayPaths, setSelectedGameplayPaths] = useState<string[]>(
@@ -287,6 +324,7 @@ export default function App() {
   const [clipSort, setClipSort] = useState<'timeline' | 'score'>('timeline');
   const [copiedClipKey, setCopiedClipKey] = useState<string | null>(null);
   const [restartingEngine, setRestartingEngine] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [cancellingJob, setCancellingJob] = useState(false);
   const [togglingPause, setTogglingPause] = useState(false);
   const [renderingApproved, setRenderingApproved] = useState(false);
@@ -310,7 +348,26 @@ export default function App() {
 
   const [job, setJob] = useState<ClipJob | null>(null);
   const [recentJobs, setRecentJobs] = useState<ClipJob[]>([]);
-  const [activeTab, setActiveTab] = useState<'create' | 'workspace'>('create');
+  const [activeTab, setActiveTab] = useState<'create' | 'workspace' | 'admin'>(
+    'create',
+  );
+  const [authStatus, setAuthStatus] = useState<AuthStatus>({
+    checked: false,
+    authenticated: false,
+    allowed: false,
+  });
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [adminUsers, setAdminUsers] = useState<AdminUserRow[]>([]);
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const [newFriendEmail, setNewFriendEmail] = useState('');
+  const [newFriendPassword, setNewFriendPassword] = useState('');
+  const [newFriendMaxDevices, setNewFriendMaxDevices] = useState(1);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [draggingFile, setDraggingFile] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -455,14 +512,219 @@ export default function App() {
     }
   }, []);
 
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch(`${API}/api/auth/status`);
+      if (res.ok) {
+        const data = await res.json();
+        setAuthStatus({ checked: true, ...data });
+      }
+    } catch {
+      // Backend still starting up.
+    }
+  }, []);
+
+  const refreshAdminUsers = useCallback(async () => {
+    setAdminBusy(true);
+    try {
+      const res = await fetch(`${API}/api/auth/admin/users`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Could not load users');
+      }
+      setAdminUsers(Array.isArray(data.users) ? data.users : []);
+    } catch (e: any) {
+      setAdminNotice(e.message || 'Failed to load users');
+    } finally {
+      setAdminBusy(false);
+    }
+  }, []);
+
+  const submitAuthForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+    setAuthBusy(true);
+    try {
+      const endpoint =
+        authMode === 'login' ? '/api/auth/login' : '/api/auth/signup';
+      const res = await fetch(`${API}${endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: authEmail.trim(),
+          password: authPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Authentication failed');
+      }
+      if (authMode === 'signup') {
+        setAuthNotice(
+          data.message || 'Account created! Ask the Admin to activate it.',
+        );
+        setAuthMode('login');
+        setAuthPassword('');
+      } else {
+        setAuthStatus({ checked: true, ...data });
+        setAuthPassword('');
+        setAuthNotice(null);
+      }
+    } catch (err: any) {
+      setAuthError(err.message || 'Sign in failed');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch(`${API}/api/auth/logout`, { method: 'POST' });
+    } catch {
+      // Ignore network errors on logout.
+    }
+    setAuthStatus((prev) => ({
+      checked: true,
+      authenticated: false,
+      allowed: false,
+      device_id: prev.device_id,
+    }));
+    setAdminUsers([]);
+    if (activeTab === 'admin') {
+      setActiveTab('create');
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!window.velocityDesktop?.installUpdate) return;
+    setError(null);
+    setAuthError(null);
+    setInstallingUpdate(true);
+    try {
+      const res = await window.velocityDesktop.installUpdate();
+      if (!res.ok && !res.canceled && res.error) {
+        setError(res.error);
+        setAuthError(res.error);
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to launch update';
+      setError(msg);
+      setAuthError(msg);
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
+  const handleAddFriend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminNotice(null);
+    setAdminBusy(true);
+    try {
+      const res = await fetch(`${API}/api/auth/admin/add-friend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: newFriendEmail.trim(),
+          password: newFriendPassword,
+          max_devices: newFriendMaxDevices,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Could not add friend');
+      }
+      setNewFriendEmail('');
+      setNewFriendPassword('');
+      setNewFriendMaxDevices(1);
+      setAdminNotice(
+        `Added & activated ${data.user?.email || 'friend'}. Remember: if Confirm Email is ON in Supabase Auth, ask them to confirm their email link once.`,
+      );
+      await refreshAdminUsers();
+    } catch (err: any) {
+      setAdminNotice(err.message || 'Failed to add friend');
+      setAdminBusy(false);
+    }
+  };
+
+  const handleUpdateFriend = async (
+    userId: string,
+    patch: {
+      is_active?: boolean;
+      max_devices?: number;
+      reset_devices?: boolean;
+    },
+  ) => {
+    setAdminNotice(null);
+    setAdminBusy(true);
+    try {
+      const res = await fetch(`${API}/api/auth/admin/update-user`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: userId, ...patch }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Update failed');
+      }
+      await refreshAdminUsers();
+    } catch (err: any) {
+      setAdminNotice(err.message || 'Update failed');
+      setAdminBusy(false);
+    }
+  };
+
+  const handleDeleteFriend = async (userId: string, email: string) => {
+    setAdminNotice(null);
+    setAdminBusy(true);
+    try {
+      const res = await fetch(`${API}/api/auth/admin/users/${userId}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Remove failed');
+      }
+      setAdminNotice(`Removed access for ${email}.`);
+      await refreshAdminUsers();
+    } catch (err: any) {
+      setAdminNotice(err.message || 'Remove failed');
+      setAdminBusy(false);
+    }
+  };
+
   useEffect(() => {
     void refreshJobs();
     void refreshGameplayPool();
     void refreshModels();
+    void refreshAuthStatus();
     return () => {
       eventSourceRef.current?.close();
     };
-  }, [refreshJobs, refreshGameplayPool, refreshModels]);
+  }, [refreshJobs, refreshGameplayPool, refreshModels, refreshAuthStatus]);
+
+  useEffect(() => {
+    if (backendOnline === true) {
+      void refreshAuthStatus();
+    }
+  }, [backendOnline, refreshAuthStatus]);
+
+  useEffect(() => {
+    if (
+      backendOnline === true &&
+      authStatus.allowed &&
+      authStatus.role === 'admin' &&
+      activeTab === 'admin'
+    ) {
+      void refreshAdminUsers();
+    }
+  }, [
+    backendOnline,
+    authStatus.allowed,
+    authStatus.role,
+    activeTab,
+    refreshAdminUsers,
+  ]);
 
   useEffect(() => {
     try {
@@ -566,8 +828,14 @@ export default function App() {
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
-    return () => window.clearInterval(timer);
-  }, [job, recentJobs]);
+    const pollTimer = window.setInterval(() => {
+      void refreshJobs();
+    }, 3000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(pollTimer);
+    };
+  }, [job, recentJobs, refreshJobs]);
 
   const subscribeToProgress = useCallback(
     (jobId: string) => {
@@ -621,50 +889,94 @@ export default function App() {
     [refreshJobs, recordEtaSample],
   );
 
+  const appendLocalVideos = useCallback((incoming: LocalVideoItem[]) => {
+    if (incoming.length === 0) return;
+    setLocalVideos((prev) => {
+      const seen = new Set(prev.map((item) => item.id));
+      const merged = [...prev];
+      let overflow = false;
+      for (const item of incoming) {
+        if (seen.has(item.id)) continue;
+        if (merged.length >= MAX_LOCAL_VIDEOS) {
+          overflow = true;
+          break;
+        }
+        seen.add(item.id);
+        merged.push(item);
+      }
+      if (overflow || incoming.length + prev.length > MAX_LOCAL_VIDEOS) {
+        setError(
+          `Maximum ${MAX_LOCAL_VIDEOS} local videos can be imported at once.`,
+        );
+      }
+      return merged;
+    });
+  }, []);
+
+  const toLocalVideoItems = (fileList: FileList | null): LocalVideoItem[] => {
+    if (!fileList) return [];
+    const items: LocalVideoItem[] = [];
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      if (!f) continue;
+      const directPath = window.velocityDesktop?.getPathForDroppedFile?.(f);
+      if (directPath) {
+        items.push({
+          id: `path:${directPath.toLowerCase()}`,
+          name: directPath.split(/[\\/]/).pop() || f.name,
+          path: directPath,
+          size: f.size,
+        });
+      } else {
+        items.push({
+          id: `file:${f.name}:${f.size}:${f.lastModified}`,
+          name: f.name,
+          file: f,
+          size: f.size,
+        });
+      }
+    }
+    return items;
+  };
+
   const handleFileChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
-      const pickedFile = e.target.files?.[0];
-      if (pickedFile) {
-        const directPath =
-          window.velocityDesktop?.getPathForDroppedFile?.(pickedFile);
-        if (directPath) {
-          setLocalFilePath(directPath);
-          setFile(null);
-        } else {
-          setFile(pickedFile);
-          setLocalFilePath(null);
-        }
-      }
+      setError(null);
+      const items = toLocalVideoItems(e.target.files);
+      appendLocalVideos(items);
+      e.target.value = '';
     },
-    [],
+    [appendLocalVideos],
   );
 
   const browseSourceVideo = useCallback(async () => {
     if (!window.velocityDesktop?.pickSourceVideo) return;
     setError(null);
     const picked = await window.velocityDesktop.pickSourceVideo();
-    if (picked) {
-      setLocalFilePath(picked);
-      setFile(null);
+    if (Array.isArray(picked) && picked.length > 0) {
+      const items: LocalVideoItem[] = picked.map((p) => ({
+        id: `path:${p.toLowerCase()}`,
+        name: p.split(/[\\/]/).pop() || p,
+        path: p,
+      }));
+      appendLocalVideos(items);
     }
-  }, []);
+  }, [appendLocalVideos]);
 
-  const handleFileDrop = useCallback((e: React.DragEvent<HTMLElement>) => {
-    e.preventDefault();
-    setDraggingFile(false);
-    const dropped = e.dataTransfer.files?.[0];
-    if (dropped) {
-      const directPath =
-        window.velocityDesktop?.getPathForDroppedFile?.(dropped);
-      if (directPath) {
-        setLocalFilePath(directPath);
-        setFile(null);
-      } else {
-        setFile(dropped);
-        setLocalFilePath(null);
-      }
-    }
-  }, []);
+  const handleFileDrop = useCallback(
+    (e: React.DragEvent<HTMLElement>) => {
+      e.preventDefault();
+      setDraggingFile(false);
+      setError(null);
+      const items = toLocalVideoItems(e.dataTransfer.files);
+      appendLocalVideos(items);
+    },
+    [appendLocalVideos],
+  );
+
+  const removeLocalVideo = (id: string) => {
+    setLocalVideos((prev) => prev.filter((item) => item.id !== id));
+  };
 
   const handleGameplayUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -780,31 +1092,6 @@ export default function App() {
     setError(null);
     setLoading(true);
     try {
-      const formData = new FormData();
-      let isKickUrl = false;
-      if (sourceType === 'local' && localFilePath) {
-        formData.append('file_path', localFilePath);
-        formData.append('source_type', 'local');
-      } else if (sourceType === 'local' && file) {
-        formData.append('file', file);
-        formData.append('source_type', 'local');
-      } else if (sourceType === 'url' && url.trim()) {
-        const normalizedUrl = url.trim().toLowerCase();
-        isKickUrl = normalizedUrl.includes('kick.com');
-        const inferredType = isKickUrl
-          ? 'kick'
-          : normalizedUrl.includes('twitch.tv')
-            ? 'twitch'
-            : normalizedUrl.includes('youtube.com') ||
-                normalizedUrl.includes('youtu.be')
-              ? 'youtube'
-              : 'other';
-        formData.append('source_type', inferredType);
-        formData.append('url', url.trim());
-      } else {
-        throw new Error('Please select a video file or enter a VOD URL');
-      }
-
       if (
         clipRangeStartSec !== null &&
         clipRangeEndSec !== null &&
@@ -812,11 +1099,14 @@ export default function App() {
       ) {
         throw new Error('Section End time must be greater than Start time.');
       }
-      if (clipRangeStartSec !== null) {
-        formData.append('clip_range_start', String(clipRangeStartSec));
+
+      if (sourceType === 'local' && localVideos.length === 0) {
+        throw new Error(
+          'Please select at least 1 video file (up to 20) or enter a VOD URL',
+        );
       }
-      if (clipRangeEndSec !== null) {
-        formData.append('clip_range_end', String(clipRangeEndSec));
+      if (sourceType === 'url' && !url.trim()) {
+        throw new Error('Please enter a VOD URL');
       }
 
       const useCustomGp =
@@ -824,116 +1114,161 @@ export default function App() {
         (selectedGameplayPaths.length > 0 ||
           gameplayPool.length > 0 ||
           Boolean(gameplayFolder.trim()));
-      formData.append('min_duration', String(minDuration));
-      formData.append('max_duration', String(maxDuration));
-      formData.append('target_count', String(targetCount));
-      formData.append(
-        'enable_captions',
-        String(enableHookBanner || enableSubtitles),
-      );
-      formData.append('enable_emojis', String(enableEmojis));
-      formData.append('enable_hook_banner', String(enableHookBanner));
-      formData.append('enable_facecam', String(enableFacecam || useCustomGp));
-      formData.append('facecam_crop_x', '0');
-      formData.append('facecam_crop_y', '0');
-      formData.append('facecam_crop_w', '0');
-      formData.append('facecam_crop_h', '0');
-      formData.append(
-        'layout_mode',
-        enableFacecam || useCustomGp ? 'split_50' : 'background_fill',
-      );
-      formData.append('caption_vertical_position', String(hookVerticalPos));
-      formData.append('caption_horizontal_position', String(hookHorizontalPos));
-      formData.append('caption_width_percent', String(hookWidthPercent));
-      formData.append('caption_font_size', String(hookFontSize));
-      formData.append('caption_bg_opacity', String(hookBgOpacity));
-      formData.append('caption_corner_radius', String(hookCornerRadius));
-      formData.append('caption_duration', String(hookDuration));
-      formData.append('hook_theme', hookTheme);
-      formData.append('enable_subtitles', String(enableSubtitles));
-      formData.append('subtitle_font', subtitleFont);
-      formData.append('subtitle_font_size', String(subtitleFontSize));
-      formData.append(
-        'subtitle_vertical_position',
-        String(subtitleVerticalPos),
-      );
-      formData.append('subtitle_bg_opacity', String(subtitleBgOpacity));
-      formData.append('subtitle_style', subtitleStyle);
-      formData.append('subtitle_highlight_color', subtitleHighlightColor);
-      formData.append('censor_profanity', String(censorProfanity));
-      formData.append('review_before_render', String(reviewBeforeRender));
-      formData.append('normalize_audio', String(normalizeAudio));
-      formData.append('render_quality', renderQuality);
-      formData.append('color_pop', String(colorPop));
-      formData.append('ollama_model', ollamaModel);
-      if (topicFocus.trim()) {
-        formData.append('topic_focus', topicFocus.trim());
-      }
-      formData.append('enable_custom_gameplay', String(useCustomGp));
-      formData.append(
-        'kick_full_frame_streamer',
-        String(activePreset === 'external' && kickFullFrameStreamer),
-      );
-      const chosenKickLayer =
-        sourceType === 'local'
-          ? localKickLayerEnabled
-            ? localKickLayerStreamer
-            : ''
-          : isKickUrl
-            ? kickStreamerOverlay
-            : '';
-      if (chosenKickLayer) {
-        formData.append('kick_streamer_overlay', chosenKickLayer);
-      }
-      if (useCustomGp) {
-        if (gameplayFolder.trim()) {
-          formData.append('gameplay_folder', gameplayFolder.trim());
+
+      const buildJobFormData = (localItem?: LocalVideoItem) => {
+        const fd = new FormData();
+        let isKickUrl = false;
+        if (sourceType === 'local' && localItem) {
+          fd.append('source_type', 'local');
+          if (localItem.path) {
+            fd.append('file_path', localItem.path);
+          } else if (localItem.file) {
+            fd.append('file', localItem.file);
+          }
+        } else {
+          const normalizedUrl = url.trim().toLowerCase();
+          isKickUrl = normalizedUrl.includes('kick.com');
+          const inferredType = isKickUrl
+            ? 'kick'
+            : normalizedUrl.includes('twitch.tv')
+              ? 'twitch'
+              : normalizedUrl.includes('youtube.com') ||
+                  normalizedUrl.includes('youtu.be')
+                ? 'youtube'
+                : 'other';
+          fd.append('source_type', inferredType);
+          fd.append('url', url.trim());
         }
-        const combinedGameplayPaths = Array.from(
-          new Set([
-            ...selectedGameplayPaths,
-            ...gameplayPool.map((g) => g.path),
-          ]),
+
+        if (clipRangeStartSec !== null) {
+          fd.append('clip_range_start', String(clipRangeStartSec));
+        }
+        if (clipRangeEndSec !== null) {
+          fd.append('clip_range_end', String(clipRangeEndSec));
+        }
+
+        fd.append('min_duration', String(minDuration));
+        fd.append('max_duration', String(maxDuration));
+        fd.append('target_count', String(targetCount));
+        fd.append(
+          'enable_captions',
+          String(enableHookBanner || enableSubtitles),
         );
-        if (combinedGameplayPaths.length > 0) {
-          formData.append(
-            'gameplay_paths_json',
-            JSON.stringify(combinedGameplayPaths),
-          );
+        fd.append('enable_emojis', String(enableEmojis));
+        fd.append('enable_hook_banner', String(enableHookBanner));
+        fd.append('enable_facecam', String(enableFacecam || useCustomGp));
+        fd.append('facecam_crop_x', '0');
+        fd.append('facecam_crop_y', '0');
+        fd.append('facecam_crop_w', '0');
+        fd.append('facecam_crop_h', '0');
+        fd.append(
+          'layout_mode',
+          enableFacecam || useCustomGp ? 'split_50' : 'background_fill',
+        );
+        fd.append('caption_vertical_position', String(hookVerticalPos));
+        fd.append('caption_horizontal_position', String(hookHorizontalPos));
+        fd.append('caption_width_percent', String(hookWidthPercent));
+        fd.append('caption_font_size', String(hookFontSize));
+        fd.append('caption_bg_opacity', String(hookBgOpacity));
+        fd.append('caption_corner_radius', String(hookCornerRadius));
+        fd.append('caption_duration', String(hookDuration));
+        fd.append('hook_theme', hookTheme);
+        fd.append('enable_subtitles', String(enableSubtitles));
+        fd.append('subtitle_font', subtitleFont);
+        fd.append('subtitle_font_size', String(subtitleFontSize));
+        fd.append('subtitle_vertical_position', String(subtitleVerticalPos));
+        fd.append('subtitle_bg_opacity', String(subtitleBgOpacity));
+        fd.append('subtitle_style', subtitleStyle);
+        fd.append('subtitle_highlight_color', subtitleHighlightColor);
+        fd.append('censor_profanity', String(censorProfanity));
+        fd.append('review_before_render', String(reviewBeforeRender));
+        fd.append('normalize_audio', String(normalizeAudio));
+        fd.append('render_quality', renderQuality);
+        fd.append('color_pop', String(colorPop));
+        fd.append('ollama_model', ollamaModel);
+        if (topicFocus.trim()) {
+          fd.append('topic_focus', topicFocus.trim());
         }
-      }
-      if (outputDir.trim()) {
-        formData.append('output_dir', outputDir.trim());
+        fd.append('enable_custom_gameplay', String(useCustomGp));
+        fd.append(
+          'kick_full_frame_streamer',
+          String(activePreset === 'external' && kickFullFrameStreamer),
+        );
+        const chosenKickLayer =
+          sourceType === 'local'
+            ? localKickLayerEnabled
+              ? localKickLayerStreamer
+              : ''
+            : isKickUrl
+              ? kickStreamerOverlay
+              : '';
+        if (chosenKickLayer) {
+          fd.append('kick_streamer_overlay', chosenKickLayer);
+        }
+        if (useCustomGp) {
+          if (gameplayFolder.trim()) {
+            fd.append('gameplay_folder', gameplayFolder.trim());
+          }
+          const combinedGameplayPaths = Array.from(
+            new Set([
+              ...selectedGameplayPaths,
+              ...gameplayPool.map((g) => g.path),
+            ]),
+          );
+          if (combinedGameplayPaths.length > 0) {
+            fd.append(
+              'gameplay_paths_json',
+              JSON.stringify(combinedGameplayPaths),
+            );
+          }
+        }
+        if (outputDir.trim()) {
+          fd.append('output_dir', outputDir.trim());
+        }
+        return fd;
+      };
+
+      const targets: Array<LocalVideoItem | undefined> =
+        sourceType === 'local' ? localVideos : [undefined];
+      const createdJobs: ClipJob[] = [];
+
+      for (const item of targets) {
+        const res = await fetch(`${API}/api/jobs`, {
+          method: 'POST',
+          body: buildJobFormData(item),
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          if (res.status === 401 || res.status === 403) {
+            void refreshAuthStatus();
+          }
+          throw new Error(body.detail || `Server error: ${res.status}`);
+        }
+        const data: ClipJob = await res.json();
+        createdJobs.push(data);
+        recordEtaSample(
+          data.id,
+          data.progress ?? 0,
+          data.status,
+          data.created_at,
+          data.updated_at,
+          true,
+        );
       }
 
-      const res = await fetch(`${API}/api/jobs`, {
-        method: 'POST',
-        body: formData,
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `Server error: ${res.status}`);
+      if (createdJobs.length > 0) {
+        setJob(createdJobs[0]);
+        setActiveTab('workspace');
+        subscribeToProgress(createdJobs[0].id);
+        void refreshJobs();
       }
-      const data: ClipJob = await res.json();
-      setJob(data);
-      recordEtaSample(
-        data.id,
-        data.progress ?? 0,
-        data.status,
-        data.created_at,
-        data.updated_at,
-        true,
-      );
-      setActiveTab('workspace');
-      subscribeToProgress(data.id);
     } catch (e: any) {
       setError(e.message || 'Failed to start clipping job');
       setLoading(false);
     }
   }, [
     sourceType,
-    file,
-    localFilePath,
+    localVideos,
     url,
     clipRangeStartSec,
     clipRangeEndSec,
@@ -976,6 +1311,8 @@ export default function App() {
     outputDir,
     subscribeToProgress,
     recordEtaSample,
+    refreshJobs,
+    refreshAuthStatus,
   ]);
 
   const cancelActiveJob = async (jobId: string) => {
@@ -1663,6 +2000,134 @@ export default function App() {
           </div>
         </div>
       )}
+      {introStage === 'done' &&
+        backendOnline === true &&
+        authStatus.checked &&
+        !authStatus.allowed && (
+          <div
+            className="auth-gate-backdrop"
+            role="dialog"
+            aria-label="Sign in to VELOCITY AI"
+          >
+            <div className="auth-card">
+              <div className="auth-brand-row">
+                <span className="titlebar-logo" aria-hidden="true">
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                  >
+                    <path d="M13 2L4.5 13.5H11L10 22L19.5 10.5H13L13 2Z" />
+                  </svg>
+                </span>
+                <div>
+                  <h2>VELOCITY AI</h2>
+                  <p>
+                    {authMode === 'login'
+                      ? 'Sign in once — stays logged in automatically'
+                      : 'Request friend access (Admin approval required)'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="auth-tabs">
+                <button
+                  type="button"
+                  className={authMode === 'login' ? 'active' : ''}
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError(null);
+                  }}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  className={authMode === 'signup' ? 'active' : ''}
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setAuthError(null);
+                  }}
+                >
+                  Create Account
+                </button>
+              </div>
+
+              <form
+                className="auth-form"
+                onSubmit={(e) => void submitAuthForm(e)}
+              >
+                <label className="field-label">
+                  Email
+                  <input
+                    className="field-input"
+                    type="email"
+                    required
+                    placeholder="you@gmail.com"
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                  />
+                </label>
+                <label className="field-label">
+                  Password
+                  <input
+                    className="field-input"
+                    type="password"
+                    required
+                    placeholder="••••••••"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                  />
+                </label>
+
+                {authError && <div className="alert-error">{authError}</div>}
+                {!authError && authStatus.error && (
+                  <div className="alert-error">{authStatus.error}</div>
+                )}
+                {authNotice && (
+                  <div className="notice-banner">{authNotice}</div>
+                )}
+
+                <button
+                  type="submit"
+                  className="btn-primary auth-submit-btn"
+                  disabled={authBusy}
+                >
+                  {authBusy
+                    ? 'Checking access...'
+                    : authMode === 'login'
+                      ? 'Sign In & Unlock Studio'
+                      : 'Create Pending Account'}
+                </button>
+              </form>
+
+              <div className="auth-footer-meta">
+                <span>Device ID: {authStatus.device_id || 'detecting...'}</span>
+                <div style={{ display: 'inline-flex', gap: 6 }}>
+                  {window.velocityDesktop?.installUpdate && (
+                    <button
+                      type="button"
+                      className="section-clear-btn"
+                      disabled={authBusy || installingUpdate}
+                      onClick={() => void handleInstallUpdate()}
+                    >
+                      {installingUpdate ? 'Updating...' : 'Install Update'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="section-clear-btn"
+                    disabled={authBusy}
+                    onClick={() => void refreshAuthStatus()}
+                  >
+                    Recheck
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       <header className="desktop-titlebar">
         <div className="titlebar-left">
           <span className="titlebar-logo" aria-hidden="true">
@@ -1750,6 +2215,32 @@ export default function App() {
                 <span className="nav-count">{job.clips?.length || 0}</span>
               )}
             </button>
+
+            {authStatus.role === 'admin' && (
+              <button
+                type="button"
+                className={`nav-item ${activeTab === 'admin' ? 'active' : ''}`}
+                onClick={() => setActiveTab('admin')}
+              >
+                <span className="nav-item-left">
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                  >
+                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                    <circle cx="9" cy="7" r="4" />
+                    <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                  </svg>
+                  Admin Access
+                </span>
+                <span className="nav-count">{adminUsers.length || ''}</span>
+              </button>
+            )}
           </nav>
 
           <div className="sidebar-divider" />
@@ -1876,13 +2367,225 @@ export default function App() {
           </div>
 
           <div className="sidebar-footer">
+            {authStatus.allowed && (
+              <div className="account-footer-row">
+                <div className="account-chip">
+                  <span className="badge">
+                    {authStatus.role === 'admin' ? 'ADMIN' : 'MEMBER'}
+                  </span>
+                  <span
+                    className="account-email"
+                    title={authStatus.email || ''}
+                  >
+                    {authStatus.email || 'Signed in'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="section-clear-btn"
+                  onClick={() => void handleLogout()}
+                >
+                  Sign Out
+                </button>
+              </div>
+            )}
             <strong>Export Save Folder</strong>
-            <span>{outputDir.trim() || 'D:\\V AI\\backend\\output'}</span>
+            <span>{outputDir.trim() || 'Default output folder'}</span>
+            {window.velocityDesktop?.installUpdate && (
+              <button
+                type="button"
+                className="btn-outline"
+                style={{
+                  marginTop: 8,
+                  width: '100%',
+                  justifyContent: 'center',
+                }}
+                disabled={installingUpdate}
+                onClick={() => void handleInstallUpdate()}
+                title="Select a .exe setup or .zip update file from Admin"
+              >
+                {installingUpdate
+                  ? 'Starting Update...'
+                  : 'Install Update (.exe / .zip)'}
+              </button>
+            )}
           </div>
         </aside>
 
         <main className="studio-main">
-          {activeTab === 'create' ? (
+          {activeTab === 'admin' && authStatus.role === 'admin' ? (
+            <>
+              <div className="view-header">
+                <div>
+                  <h1>Admin Friend Access</h1>
+                  <p>
+                    Create, pause, block, or reset PC locks for friends using
+                    VELOCITY AI.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn-outline"
+                  disabled={adminBusy}
+                  onClick={() => void refreshAdminUsers()}
+                >
+                  {adminBusy ? 'Refreshing...' : 'Refresh List'}
+                </button>
+              </div>
+
+              {adminNotice && (
+                <div className="notice-banner" style={{ marginBottom: 14 }}>
+                  {adminNotice}
+                </div>
+              )}
+
+              <div className="admin-grid">
+                <section className="studio-card">
+                  <div className="card-head">
+                    <span className="step-pill">ADD FRIEND</span>
+                    <div className="card-title">Grant New Friend Access</div>
+                  </div>
+                  <form
+                    className="auth-form"
+                    onSubmit={(e) => void handleAddFriend(e)}
+                  >
+                    <label className="field-label">
+                      Friend Email
+                      <input
+                        className="field-input"
+                        type="email"
+                        required
+                        placeholder="friend@gmail.com"
+                        value={newFriendEmail}
+                        onChange={(e) => setNewFriendEmail(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-label">
+                      Temporary Password (min 6 chars)
+                      <input
+                        className="field-input"
+                        type="text"
+                        required
+                        minLength={6}
+                        placeholder="e.g. Velocity@2026"
+                        value={newFriendPassword}
+                        onChange={(e) => setNewFriendPassword(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-label">
+                      Max Allowed PCs
+                      <select
+                        className="field-select"
+                        value={String(newFriendMaxDevices)}
+                        onChange={(e) =>
+                          setNewFriendMaxDevices(Number(e.target.value))
+                        }
+                      >
+                        <option value="1">1 PC (Strict Anti-Share)</option>
+                        <option value="2">2 PCs</option>
+                        <option value="3">3 PCs</option>
+                      </select>
+                    </label>
+                    <button
+                      type="submit"
+                      className="btn-primary auth-submit-btn"
+                      disabled={adminBusy}
+                    >
+                      {adminBusy ? 'Adding...' : 'Add & Activate Friend'}
+                    </button>
+                  </form>
+                </section>
+
+                <section className="studio-card">
+                  <div className="card-head">
+                    <span className="step-pill">
+                      USERS ({adminUsers.length})
+                    </span>
+                    <div className="card-title">Manage Friend Access</div>
+                  </div>
+                  <div className="admin-users-list">
+                    {adminUsers.length === 0 ? (
+                      <div className="empty-state">
+                        No users loaded yet. Click Refresh List.
+                      </div>
+                    ) : (
+                      adminUsers.map((u) => {
+                        const isSelf = u.id === authStatus.user_id;
+                        const devCount = Array.isArray(u.device_ids)
+                          ? u.device_ids.length
+                          : 0;
+                        return (
+                          <div key={u.id} className="admin-user-row">
+                            <div className="admin-user-info">
+                              <div className="admin-user-top">
+                                <strong>{u.email}</strong>
+                                <span
+                                  className={`status-pill ${
+                                    u.is_active ? 'completed' : 'failed'
+                                  }`}
+                                >
+                                  {u.is_active ? 'Active' : 'Blocked'}
+                                </span>
+                                <span className="badge">{u.role}</span>
+                              </div>
+                              <div className="muted-note">
+                                Linked PCs: {devCount} / {u.max_devices} ·{' '}
+                                {u.last_seen_at
+                                  ? `Last active ${new Date(u.last_seen_at).toLocaleString()}`
+                                  : 'Never logged in yet'}
+                              </div>
+                            </div>
+                            {!isSelf && (
+                              <div className="admin-user-actions">
+                                <button
+                                  type="button"
+                                  className={`btn-outline ${
+                                    u.is_active ? 'btn-danger-ghost' : ''
+                                  }`}
+                                  disabled={adminBusy}
+                                  onClick={() =>
+                                    void handleUpdateFriend(u.id, {
+                                      is_active: !u.is_active,
+                                    })
+                                  }
+                                >
+                                  {u.is_active ? 'Block' : 'Allow'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-outline"
+                                  disabled={adminBusy || devCount === 0}
+                                  title="Clear linked PC so friend can sign in on a new computer"
+                                  onClick={() =>
+                                    void handleUpdateFriend(u.id, {
+                                      reset_devices: true,
+                                    })
+                                  }
+                                >
+                                  Reset PC
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn danger"
+                                  title="Remove friend"
+                                  disabled={adminBusy}
+                                  onClick={() =>
+                                    void handleDeleteFriend(u.id, u.email)
+                                  }
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </section>
+              </div>
+            </>
+          ) : activeTab === 'create' ? (
             <>
               <div className="view-header">
                 <div>
@@ -1985,7 +2688,7 @@ export default function App() {
                           <button
                             type="button"
                             className={`dropzone ${draggingFile ? 'dragging' : ''} ${
-                              localFilePath || file ? 'has-file' : ''
+                              localVideos.length > 0 ? 'has-file' : ''
                             }`}
                             onClick={() => void browseSourceVideo()}
                             onDragOver={(e) => {
@@ -2004,7 +2707,7 @@ export default function App() {
                                 stroke="currentColor"
                                 strokeWidth="2"
                               >
-                                {localFilePath || file ? (
+                                {localVideos.length > 0 ? (
                                   <polyline points="20 6 9 17 4 12" />
                                 ) : (
                                   <>
@@ -2016,25 +2719,22 @@ export default function App() {
                               </svg>
                             </div>
                             <span className="dropzone-title">
-                              {localFilePath
-                                ? localFilePath.split(/[\\/]/).pop() ||
-                                  localFilePath
-                                : file
-                                  ? file.name
-                                  : 'Drop stream recording here or click to browse'}
+                              {localVideos.length === 1
+                                ? localVideos[0].name
+                                : localVideos.length > 1
+                                  ? `${localVideos.length} / ${MAX_LOCAL_VIDEOS} videos queued`
+                                  : `Drop up to ${MAX_LOCAL_VIDEOS} videos here or click to browse`}
                             </span>
                             <span className="dropzone-sub">
-                              {localFilePath
-                                ? 'Direct disk read (0 extra copy) · Click or drop to replace'
-                                : file
-                                  ? `${formatBytes(file.size)} · Click to replace`
-                                  : 'Supports MP4, MKV, MOV, WEBM'}
+                              {localVideos.length > 0
+                                ? `Click or drop to add more (${localVideos.length}/${MAX_LOCAL_VIDEOS} max · 0-copy disk read)`
+                                : `Supports MP4, MKV, MOV, WEBM (up to ${MAX_LOCAL_VIDEOS} videos at once)`}
                             </span>
                           </button>
                         ) : (
                           <label
                             className={`dropzone ${draggingFile ? 'dragging' : ''} ${
-                              localFilePath || file ? 'has-file' : ''
+                              localVideos.length > 0 ? 'has-file' : ''
                             }`}
                             onDragOver={(e) => {
                               e.preventDefault();
@@ -2046,6 +2746,7 @@ export default function App() {
                             <input
                               className="hidden-file-input"
                               type="file"
+                              multiple
                               accept=".mp4,.mkv,.mov,.webm"
                               onChange={handleFileChange}
                             />
@@ -2058,7 +2759,7 @@ export default function App() {
                                 stroke="currentColor"
                                 strokeWidth="2"
                               >
-                                {localFilePath || file ? (
+                                {localVideos.length > 0 ? (
                                   <polyline points="20 6 9 17 4 12" />
                                 ) : (
                                   <>
@@ -2070,21 +2771,65 @@ export default function App() {
                               </svg>
                             </div>
                             <span className="dropzone-title">
-                              {localFilePath
-                                ? localFilePath.split(/[\\/]/).pop() ||
-                                  localFilePath
-                                : file
-                                  ? file.name
-                                  : 'Drop stream recording here or click to browse'}
+                              {localVideos.length === 1
+                                ? localVideos[0].name
+                                : localVideos.length > 1
+                                  ? `${localVideos.length} / ${MAX_LOCAL_VIDEOS} videos queued`
+                                  : `Drop up to ${MAX_LOCAL_VIDEOS} videos here or click to browse`}
                             </span>
                             <span className="dropzone-sub">
-                              {localFilePath
-                                ? 'Direct disk read (0 extra copy) · Click or drop to replace'
-                                : file
-                                  ? `${formatBytes(file.size)} · Click to replace`
-                                  : 'Supports MP4, MKV, MOV, WEBM'}
+                              {localVideos.length > 0
+                                ? `Click or drop to add more (${localVideos.length}/${MAX_LOCAL_VIDEOS} max)`
+                                : `Supports MP4, MKV, MOV, WEBM (up to ${MAX_LOCAL_VIDEOS} videos at once)`}
                             </span>
                           </label>
+                        )}
+                        {localVideos.length > 0 && (
+                          <div className="selected-videos-panel">
+                            <div className="selected-videos-head">
+                              <span>
+                                Selected Videos ({localVideos.length}/
+                                {MAX_LOCAL_VIDEOS})
+                              </span>
+                              <button
+                                type="button"
+                                className="section-clear-btn"
+                                onClick={() => setLocalVideos([])}
+                              >
+                                Clear All
+                              </button>
+                            </div>
+                            <div className="selected-videos-list">
+                              {localVideos.map((vid, idx) => (
+                                <div
+                                  key={vid.id}
+                                  className="selected-video-row"
+                                >
+                                  <span
+                                    className="selected-video-name"
+                                    title={vid.path || vid.name}
+                                  >
+                                    {idx + 1}. {vid.name}
+                                  </span>
+                                  <span className="selected-video-meta">
+                                    {vid.path
+                                      ? '0-copy'
+                                      : vid.size
+                                        ? formatBytes(vid.size)
+                                        : ''}
+                                    <button
+                                      type="button"
+                                      className="icon-btn danger"
+                                      title="Remove video"
+                                      onClick={() => removeLocalVideo(vid.id)}
+                                    >
+                                      ×
+                                    </button>
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
                         )}
                         <label
                           className={`switch-card ${
@@ -3192,7 +3937,9 @@ export default function App() {
                         >
                           <path d="M21 12a9 9 0 1 1-6.219-8.56" />
                         </svg>
-                        Processing Stream...
+                        {sourceType === 'local' && localVideos.length > 1
+                          ? `Queueing ${localVideos.length} Videos...`
+                          : 'Processing Stream...'}
                       </>
                     ) : (
                       <>
@@ -3204,7 +3951,11 @@ export default function App() {
                         >
                           <path d="M13 2L4.5 13.5H11L10 22L19.5 10.5H13L13 2Z" />
                         </svg>
-                        Start Automatic Clipping
+                        {sourceType === 'local' && localVideos.length > 1
+                          ? reviewBeforeRender
+                            ? `Analyze & Review ${localVideos.length} Videos`
+                            : `Queue & Export All ${localVideos.length} Videos`
+                          : 'Start Automatic Clipping'}
                       </>
                     )}
                   </button>

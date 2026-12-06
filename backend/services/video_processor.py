@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.models.schemas import ClipConfig, FacecamPosition, normalize_kick_streamer_overlay
+from backend.paths import FFMPEG_PATH, FFPROBE_PATH, KICK_LAYERS_DIR, TEMP_DIR as DEFAULT_TEMP_DIR
 
 logger = logging.getLogger(__name__)
-KICK_LAYERS_DIR = Path(r"D:\V AI\backend\assets\kick_layers")
 
 _EDGE_PATHS = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -24,8 +24,8 @@ _EDGE_PATHS = (
 
 class VideoProcessor:
     def __init__(self):
-        self.ffmpeg_path = r"D:\V AI\tools\ffmpeg\bin\ffmpeg.exe"
-        self.ffprobe_path = self.ffmpeg_path.replace('ffmpeg.exe', 'ffprobe.exe')
+        self.ffmpeg_path = FFMPEG_PATH
+        self.ffprobe_path = FFPROBE_PATH
 
     def _render_hook_png(
         self,
@@ -656,7 +656,7 @@ class VideoProcessor:
             dur = float(getattr(config, 'caption_duration', 60.0))
             theme = str(getattr(config, 'hook_theme', 'light') or 'light').lower()
             end_t = duration if dur <= 0 else min(duration, dur)
-            temp_dir = Path(r"D:\V AI\backend\temp")
+            temp_dir = DEFAULT_TEMP_DIR
 
             hook_png = self._render_hook_png(
                 hook_text=hook_text,

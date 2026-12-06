@@ -8,12 +8,13 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from backend.models.schemas import ClipJob
+from backend.paths import JOB_STORE_PATH
 
 
 class JobStore:
     VERSION = 1
 
-    def __init__(self, path: str | Path = r"D:\V AI\backend\state\job_records.json"):
+    def __init__(self, path: str | Path = JOB_STORE_PATH):
         self.path = Path(path)
         self._lock = threading.RLock()
         self._legacy_manual_jobs: List[Dict[str, Any]] = []

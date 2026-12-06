@@ -18,6 +18,7 @@ if sys.platform == 'win32':
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 from faster_whisper import BatchedInferencePipeline, WhisperModel
+from backend.paths import FFMPEG_PATH, FFPROBE_PATH, WHISPER_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +36,9 @@ class Transcriber:
         if self.model is not None:
             return
 
-        model_path = r"D:\V AI\backend\models\whisper\models--Systran--faster-whisper-medium\snapshots\main"
-        if not os.path.exists(os.path.join(model_path, "model.bin")):
-            model_path = self.model_size
+        WHISPER_DIR.mkdir(parents=True, exist_ok=True)
+        local_snap = WHISPER_DIR / "models--Systran--faster-whisper-medium" / "snapshots" / "main"
+        model_path = str(local_snap) if (local_snap / "model.bin").exists() else self.model_size
 
         try:
             logger.info(f"Loading Whisper model: {model_path} on {self.device}")
@@ -45,7 +46,7 @@ class Transcriber:
                 model_path,
                 device=self.device,
                 compute_type=self.compute_type,
-                download_root=r"D:\V AI\backend\models\whisper"
+                download_root=str(WHISPER_DIR),
             )
             self.batched_model = BatchedInferencePipeline(model=self.model) if self.device == "cuda" else None
             logger.info("Whisper model loaded successfully")
@@ -58,7 +59,7 @@ class Transcriber:
                 model_path,
                 device=self.device,
                 compute_type=self.compute_type,
-                download_root=r"D:\V AI\backend\models\whisper"
+                download_root=str(WHISPER_DIR),
             )
             logger.info("Whisper model loaded on CPU")
 
@@ -352,7 +353,7 @@ class Transcriber:
             return []
 
         cmd = [
-            r"D:\V AI\tools\ffmpeg\bin\ffprobe.exe",
+            FFPROBE_PATH,
             '-v', 'error',
             '-show_entries', 'format=duration',
             '-of', 'default=noprint_wrappers=1:nokey=1',
@@ -409,7 +410,7 @@ class Transcriber:
     def _extract_audio_chunk(self, input_path: str, output_path: str, start: float, end: float):
         """Extract audio chunk using ffmpeg."""
         cmd = [
-            r"D:\V AI\tools\ffmpeg\bin\ffmpeg.exe", '-y',
+            FFMPEG_PATH, '-y',
             '-ss', str(start),
             '-t', str(end - start),
             '-i', input_path,

@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 contextBridge.exposeInMainWorld('velocityDesktop', {
   customTitlebar: true,
-  pickSourceVideo: (): Promise<string | null> =>
+  pickSourceVideo: (): Promise<string[]> =>
     ipcRenderer.invoke('dialog:pick-source-video'),
   getPathForDroppedFile: (file: File): string => {
     try {
@@ -21,6 +21,11 @@ contextBridge.exposeInMainWorld('velocityDesktop', {
     ipcRenderer.invoke('shell:open-path', targetPath),
   restartEngine: (): Promise<{ alive: boolean }> =>
     ipcRenderer.invoke('engine:restart'),
+  installUpdate: (): Promise<{
+    ok: boolean;
+    canceled: boolean;
+    error: string | null;
+  }> => ipcRenderer.invoke('app:install-update'),
   notifyJobDone: (title: string, body: string): Promise<boolean> =>
     ipcRenderer.invoke('notify:job-done', { title, body }),
 });

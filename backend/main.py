@@ -14,6 +14,7 @@ import tempfile
 import threading
 import urllib.request
 import uuid
+import weakref
 from pathlib import Path
 from typing import Dict, Optional, List, Literal
 from contextlib import asynccontextmanager
@@ -28,17 +29,25 @@ from backend.models.schemas import (
     ClipJob, JobStatus, VideoInput, VideoSourceType, ClipConfig,
     JobProgress, FacecamPosition, LayoutMode, Moment, normalize_kick_streamer_overlay
 )
+from backend.paths import (
+    GAMEPLAY_POOL_DIR,
+    LOGS_DIR,
+    OUTPUT_DIR,
+    STAGED_DIR,
+    UPLOADS_DIR,
+)
+from backend.services.auth_client import AuthClient
 from backend.services.downloader import VideoDownloader
 from backend.services.clip_assembler import ClipAssembler
 from backend.services.job_store import JobStore
 
 # Configure logging
-os.makedirs(r"D:\V AI\backend\logs", exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler(r"D:\V AI\backend\logs\app.log", encoding='utf-8'),
+        logging.FileHandler(LOGS_DIR / "app.log", encoding='utf-8'),
         logging.StreamHandler()
     ]
 )
@@ -52,11 +61,45 @@ paused_jobs: set = set()
 paused_pre_status: Dict[str, JobStatus] = {}
 progress_subscribers: Dict[str, List[asyncio.Queue]] = {}
 job_store = JobStore()
+auth_client = AuthClient()
 main_loop: Optional[asyncio.AbstractEventLoop] = None
+_loop_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_heavy_job_semaphore() -> asyncio.Semaphore:
+    """Serialize heavy Whisper/Ollama/NVENC jobs 1-at-a-time per event loop to protect 6GB VRAM."""
+    loop = asyncio.get_running_loop()
+    sem = _loop_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _loop_semaphores[loop] = sem
+    return sem
 
 
 class ApprovedMomentsPayload(BaseModel):
     moments: List[Moment]
+
+
+class LoginPayload(BaseModel):
+    email: str
+    password: str
+
+
+class AdminAddFriendPayload(BaseModel):
+    email: str
+    password: str
+    max_devices: int = 1
+    expires_at: Optional[str] = None
+
+
+class AdminUpdateUserPayload(BaseModel):
+    user_id: str
+    is_active: Optional[bool] = None
+    max_devices: Optional[int] = None
+    expires_at: Optional[str] = "__UNSET__"
+    reset_devices: bool = False
 
 
 def is_job_cancelled(job_id: str) -> bool:
@@ -84,8 +127,8 @@ ACTIVE_JOB_STATUSES = {
     JobStatus.ASSEMBLING_CLIPS,
     JobStatus.PAUSED,
 }
-DEFAULT_OUTPUT_DIR = Path(r"D:\V AI\backend\output")
-STAGED_CLIPS_ROOT = Path(r"D:\V AI\backend\temp\staged")
+DEFAULT_OUTPUT_DIR = OUTPUT_DIR
+STAGED_CLIPS_ROOT = STAGED_DIR
 
 
 def _is_staged_clip(clip_path: str) -> bool:
@@ -379,70 +422,75 @@ async def process_job(job_id: str):
 
     cancel_check = lambda: is_job_cancelled(job_id)
     pause_check = lambda: is_job_paused(job_id)
+    update_progress(job_id, 0.02, "pending", "Queued — waiting to start...")
 
     try:
-        with jobs_lock:
-            job.status = JobStatus.DOWNLOADING
-        persist_job_records()
-        update_progress(job_id, 0.05, "downloading", "Starting download...")
+        async with _get_heavy_job_semaphore():
+            if cancel_check():
+                raise RuntimeError("Job cancelled by user")
 
-        source_path = await asyncio.to_thread(
-            downloader.download,
-            job,
-            lambda p, s, m: update_progress(job_id, p, s, m),
-            cancel_check,
-            pause_check,
-        )
-        if cancel_check():
-            raise RuntimeError("Job cancelled by user")
+            with jobs_lock:
+                job.status = JobStatus.DOWNLOADING
+            persist_job_records()
+            update_progress(job_id, 0.05, "downloading", "Starting download...")
 
-        with jobs_lock:
-            job.source_video_path = source_path
-        persist_job_records()
-
-        video_info = await asyncio.to_thread(downloader.get_video_info, source_path)
-        with jobs_lock:
-            job.video_duration = video_info.get('duration', 0)
-        logger.info(f"Video duration: {job.video_duration:.1f}s")
-
-        with jobs_lock:
-            job.status = JobStatus.TRANSCRIBING
-        persist_job_records()
-        update_progress(job_id, 0.1, "transcribing", "Starting transcription...")
-
-        review_mode = bool(getattr(job.input.clip_config, "review_before_render", False))
-        if review_mode:
-            moments = await asyncio.to_thread(
-                assembler.prepare_review,
+            source_path = await asyncio.to_thread(
+                downloader.download,
                 job,
                 lambda p, s, m: update_progress(job_id, p, s, m),
                 cancel_check,
                 pause_check,
             )
-            if not moments:
-                raise RuntimeError("No detectable moments found in this video.")
-            with jobs_lock:
-                job.status = JobStatus.AWAITING_REVIEW
-                job.progress = 0.72
-                job.current_step = "awaiting_review"
-                job.updated_at = datetime.now()
-            update_progress(
-                job_id,
-                0.72,
-                "awaiting_review",
-                f"Review {len(moments)} detected moments before rendering",
-            )
-            persist_job_records()
-            return
+            if cancel_check():
+                raise RuntimeError("Job cancelled by user")
 
-        clip_paths = await asyncio.to_thread(
-            assembler.assemble_clips,
-            job,
-            lambda p, s, m: update_progress(job_id, p, s, m),
-            cancel_check,
-            pause_check,
-        )
-        await _finalize_render_job(job_id, clip_paths)
+            with jobs_lock:
+                job.source_video_path = source_path
+            persist_job_records()
+
+            video_info = await asyncio.to_thread(downloader.get_video_info, source_path)
+            with jobs_lock:
+                job.video_duration = video_info.get('duration', 0)
+            logger.info(f"Video duration: {job.video_duration:.1f}s")
+
+            with jobs_lock:
+                job.status = JobStatus.TRANSCRIBING
+            persist_job_records()
+            update_progress(job_id, 0.1, "transcribing", "Starting transcription...")
+
+            review_mode = bool(getattr(job.input.clip_config, "review_before_render", False))
+            if review_mode:
+                moments = await asyncio.to_thread(
+                    assembler.prepare_review,
+                    job,
+                    lambda p, s, m: update_progress(job_id, p, s, m),
+                    cancel_check,
+                    pause_check,
+                )
+                if not moments:
+                    raise RuntimeError("No detectable moments found in this video.")
+                with jobs_lock:
+                    job.status = JobStatus.AWAITING_REVIEW
+                    job.progress = 0.72
+                    job.current_step = "awaiting_review"
+                    job.updated_at = datetime.now()
+                update_progress(
+                    job_id,
+                    0.72,
+                    "awaiting_review",
+                    f"Review {len(moments)} detected moments before rendering",
+                )
+                persist_job_records()
+                return
+
+            clip_paths = await asyncio.to_thread(
+                assembler.assemble_clips,
+                job,
+                lambda p, s, m: update_progress(job_id, p, s, m),
+                cancel_check,
+                pause_check,
+            )
+            await _finalize_render_job(job_id, clip_paths)
 
     except Exception as e:
         logger.error(f"Job {job_id} stopped/failed: {e}", exc_info=True)
@@ -462,14 +510,17 @@ async def render_approved_task(job_id: str):
     cancel_check = lambda: is_job_cancelled(job_id)
     pause_check = lambda: is_job_paused(job_id)
     try:
-        clip_paths = await asyncio.to_thread(
-            assembler.render_approved_moments,
-            job,
-            lambda p, s, m: update_progress(job_id, p, s, m),
-            cancel_check,
-            pause_check,
-        )
-        await _finalize_render_job(job_id, clip_paths)
+        async with _get_heavy_job_semaphore():
+            if cancel_check():
+                raise RuntimeError("Job cancelled by user")
+            clip_paths = await asyncio.to_thread(
+                assembler.render_approved_moments,
+                job,
+                lambda p, s, m: update_progress(job_id, p, s, m),
+                cancel_check,
+                pause_check,
+            )
+            await _finalize_render_job(job_id, clip_paths)
     except Exception as e:
         logger.error(f"Approved render failed for {job_id}: {e}", exc_info=True)
         _mark_job_exception(job_id, e)
@@ -531,6 +582,11 @@ async def create_job(
     output_dir: Optional[str] = Form(None),
 ):
     """Create a new automatic clip job from local file or URL."""
+    try:
+        await asyncio.to_thread(auth_client.require_active_access)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
     if min_duration > max_duration:
         min_duration, max_duration = max_duration, min_duration
 
@@ -547,7 +603,7 @@ async def create_job(
 
     file_path_var = None
     if file:
-        upload_dir = Path(r"D:\V AI\backend\temp\uploads")
+        upload_dir = UPLOADS_DIR
         upload_dir.mkdir(parents=True, exist_ok=True)
         safe_name = Path((file.filename or "upload.mp4").replace("\\", "/")).name
         file_path_var = str(upload_dir / f"{uuid.uuid4().hex}_{safe_name}")
@@ -579,7 +635,7 @@ async def create_job(
             raise HTTPException(status_code=400, detail="Invalid gameplay_paths_json")
 
     if gameplay_files:
-        gp_dir = Path(r"D:\V AI\backend\gameplay_pool")
+        gp_dir = GAMEPLAY_POOL_DIR
         gp_dir.mkdir(parents=True, exist_ok=True)
         for gp_up in gameplay_files:
             if not gp_up or not gp_up.filename:
@@ -1075,6 +1131,11 @@ async def render_approved_moments_route(
     job_id: str, payload: ApprovedMomentsPayload, background_tasks: BackgroundTasks
 ):
     """Render only user-reviewed/selected moments for an AWAITING_REVIEW job."""
+    try:
+        await asyncio.to_thread(auth_client.require_active_access)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
     if not payload.moments:
         raise HTTPException(status_code=400, detail="Select at least 1 moment to render")
 
@@ -1124,7 +1185,7 @@ async def list_ollama_models():
 @app.get("/api/gameplay-pool")
 async def list_gameplay_pool():
     """List saved random background gameplay clips available for Kick / Custom Gameplay mode."""
-    gp_dir = Path(r"D:\V AI\backend\gameplay_pool")
+    gp_dir = GAMEPLAY_POOL_DIR
     gp_dir.mkdir(parents=True, exist_ok=True)
     exts = {'.mp4', '.mkv', '.mov', '.webm', '.flv', '.avi'}
     items = []
@@ -1137,7 +1198,7 @@ async def list_gameplay_pool():
 @app.post("/api/gameplay-pool/upload")
 async def upload_gameplay_pool(files: List[UploadFile] = File(...)):
     """Upload multiple random gameplay clips (e.g. 10-20) into the reusable gameplay pool."""
-    gp_dir = Path(r"D:\V AI\backend\gameplay_pool")
+    gp_dir = GAMEPLAY_POOL_DIR
     gp_dir.mkdir(parents=True, exist_ok=True)
     exts = {'.mp4', '.mkv', '.mov', '.webm', '.flv', '.avi'}
     saved = []
@@ -1162,7 +1223,7 @@ async def upload_gameplay_pool(files: List[UploadFile] = File(...)):
 async def delete_gameplay_clip(filename: str):
     """Remove a single clip from the gameplay pool."""
     safe_name = Path(filename.replace("\\", "/")).name
-    target = Path(r"D:\V AI\backend\gameplay_pool") / safe_name
+    target = GAMEPLAY_POOL_DIR / safe_name
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Gameplay clip not found")
     target.unlink()
@@ -1172,7 +1233,7 @@ async def delete_gameplay_clip(filename: str):
 @app.delete("/api/gameplay-pool")
 async def clear_gameplay_pool():
     """Clear all clips from the saved gameplay pool."""
-    gp_dir = Path(r"D:\V AI\backend\gameplay_pool")
+    gp_dir = GAMEPLAY_POOL_DIR
     removed = 0
     if gp_dir.is_dir():
         for f in gp_dir.iterdir():
@@ -1230,6 +1291,103 @@ async def browse_system_gameplay(mode: str = "files"):
         raise HTTPException(status_code=400, detail="mode must be 'files' or 'folder'")
     paths = await asyncio.to_thread(_browse_system_gameplay_sync, mode)
     return {"mode": mode, "paths": paths}
+
+
+@app.get("/api/auth/status")
+async def auth_status_route():
+    """Check current saved login session + Supabase access & device lock."""
+    return await asyncio.to_thread(auth_client.get_session_status, True)
+
+
+@app.post("/api/auth/login")
+async def auth_login_route(payload: LoginPayload):
+    """Sign in with Supabase email/password, verify Admin approval, and save persistent session."""
+    try:
+        return await asyncio.to_thread(auth_client.login, payload.email, payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/auth/signup")
+async def auth_signup_route(payload: LoginPayload):
+    """Create a pending account in Supabase Auth (Admin still must activate it in app_users)."""
+    try:
+        return await asyncio.to_thread(auth_client.signup, payload.email, payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@app.post("/api/auth/logout")
+async def auth_logout_route():
+    """Sign out and clear local saved session."""
+    await asyncio.to_thread(auth_client.logout)
+    return {"ok": True}
+
+
+@app.get("/api/auth/admin/users")
+async def auth_admin_list_users_route():
+    """Admin-only: list all approved/disabled friend accounts."""
+    try:
+        return {"users": await asyncio.to_thread(auth_client.admin_list_users)}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/admin/add-friend")
+async def auth_admin_add_friend_route(payload: AdminAddFriendPayload):
+    """Admin-only: create a friend login and activate it in app_users."""
+    try:
+        row = await asyncio.to_thread(
+            auth_client.admin_add_friend,
+            payload.email,
+            payload.password,
+            payload.max_devices,
+            payload.expires_at,
+        )
+        return {"user": row}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/admin/update-user")
+async def auth_admin_update_user_route(payload: AdminUpdateUserPayload):
+    """Admin-only: enable/disable access, change device cap/expiry, or reset linked PCs."""
+    try:
+        row = await asyncio.to_thread(
+            auth_client.admin_update_user,
+            payload.user_id,
+            payload.is_active,
+            payload.max_devices,
+            payload.expires_at,
+            payload.reset_devices,
+        )
+        return {"user": row}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/auth/admin/users/{user_id}")
+async def auth_admin_delete_user_route(user_id: str):
+    """Admin-only: remove a friend's app access row."""
+    try:
+        await asyncio.to_thread(auth_client.admin_delete_user, user_id)
+        return {"deleted": user_id}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/health")

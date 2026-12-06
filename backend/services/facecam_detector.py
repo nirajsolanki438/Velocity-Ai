@@ -27,9 +27,9 @@ try:
 except ImportError:
     pass
 
-YUNET_MODEL = os.path.normpath(
-    os.path.join(os.path.dirname(__file__), "..", "models", "face_detection_yunet_2023mar.onnx")
-)
+from backend.paths import YUNET_MODEL_PATH
+
+YUNET_MODEL = str(YUNET_MODEL_PATH)
 if not os.path.exists(YUNET_MODEL):
     YUNET_MODEL = r"D:\V AI\backend\models\face_detection_yunet_2023mar.onnx"
 
