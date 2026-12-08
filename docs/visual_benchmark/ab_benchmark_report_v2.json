@@ -1,0 +1,877 @@
+{
+  "metrics": {
+    "idle_vram_mib": 32,
+    "final_idle_vram_mib": 32,
+    "insightface_total_s": 18.717,
+    "gemma_times_s": [
+      9.601,
+      3.719,
+      4.124,
+      4.018,
+      3.825,
+      4.488,
+      4.009,
+      4.503
+    ],
+    "gemma_load_s": 5.538,
+    "gemma_steady_avg_s": 4.1,
+    "gemma_peak_vram_mib": 3808,
+    "gemma_unload_s": 0.038,
+    "vram_between_models_mib": 32,
+    "qwen_compose_s": 26.57,
+    "qwen_peak_vram_mib": 4140,
+    "final_unload_s": 0.033
+  },
+  "comparisons": [
+    {
+      "clip": 1,
+      "window": "201.1s-229.6s (28.5s)",
+      "transcript": "Why is quality so bad? Bro, not this shit again, bro. I can't. Oh my god, bro.",
+      "baseline_qwen_only": "N3on's rant got Nevaeh.",
+      "previous_vision_hook": "N3on's rant got real 😂",
+      "previous_gemma_event": {
+        "visual_event": "A man in a black hoodie with a Chrome Hearts design is sitting in a car. He is wearing glasses and has light blonde hair. The background is dark and blurry.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "inside a car",
+        "people_count": "1",
+        "visible_event": "A person is sitting in a car wearing a black hoodie with a logo. The background is blurry and appears to be outdoors.",
+        "left_or_solo_person": "The person is wearing glasses, has light blonde hair, and is smiling slightly.",
+        "right_or_other_people": "There are no other people visible.",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "unknown",
+        "visual_interaction_type": "solo",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 9.601,
+      "spatial_insightface": {
+        "max_faces": 1,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "right": {
+            "identity": "N3on",
+            "confidence": 0.389,
+            "appearances": 1
+          },
+          "center": {
+            "identity": "N3on",
+            "confidence": 0.6178,
+            "appearances": 2
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "right",
+                "x_center": 0.679,
+                "area_frac": 0.0642,
+                "identity": "N3on",
+                "confidence": 0.389
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.524,
+                "area_frac": 0.0605,
+                "identity": "N3on",
+                "confidence": 0.6178
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.533,
+                "area_frac": 0.0535,
+                "identity": "N3on",
+                "confidence": 0.6126
+              }
+            ]
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on's quality check 😂",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "unknown"
+      },
+      "validator": "ok"
+    },
+    {
+      "clip": 2,
+      "window": "251.1s-279.6s (28.5s)",
+      "transcript": "High-volume scream or sudden reaction peak!",
+      "baseline_qwen_only": "N3on got screamed at.",
+      "previous_vision_hook": "N3on got a shocker 🔥",
+      "previous_gemma_event": {
+        "visual_event": "A young man wearing a black hoodie with a large graphic is sitting in a car. The background is dark.",
+        "facecam_reactions": "silent",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "inside a dark car",
+        "people_count": "1",
+        "visible_event": "A person is sitting in a car, wearing a hoodie with a pattern. The background is dark and blurry.",
+        "left_or_solo_person": "person wearing glasses, with blonde hair, is looking directly at the camera with a serious expression.",
+        "right_or_other_people": "none",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "unknown",
+        "visual_interaction_type": "solo",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 3.719,
+      "spatial_insightface": {
+        "max_faces": 1,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "center": {
+            "identity": "N3on",
+            "confidence": 0.6466,
+            "appearances": 3
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.502,
+                "area_frac": 0.0519,
+                "identity": "N3on",
+                "confidence": 0.6327
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.534,
+                "area_frac": 0.0576,
+                "identity": "N3on",
+                "confidence": 0.5962
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.536,
+                "area_frac": 0.0522,
+                "identity": "N3on",
+                "confidence": 0.6466
+              }
+            ]
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on's scream heard inside 🥀",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "unknown"
+      },
+      "validator": "ok"
+    },
+    {
+      "clip": 3,
+      "window": "366.1s-394.6s (28.5s)",
+      "transcript": "High-volume scream or sudden reaction peak!",
+      "baseline_qwen_only": "Nevaeh's high-volume scream.",
+      "previous_vision_hook": "N3on's reactions got loud 😭",
+      "previous_gemma_event": {
+        "visual_event": "A person in a car is wearing a black hoodie with a chrome logo and glasses. The person is holding a phone.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "low"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "inside a dark car",
+        "people_count": "1",
+        "visible_event": "a person is sitting in a car, holding a phone, and looking at the camera",
+        "left_or_solo_person": "person in glasses, wearing a black hoodie with a graphic print, has gray hair, is holding a phone with his right hand, and looking at the camera with a neutral expression",
+        "right_or_other_people": "none",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "center",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 4.124,
+      "spatial_insightface": {
+        "max_faces": 1,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "center": {
+            "identity": "N3on",
+            "confidence": 0.6539,
+            "appearances": 2
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.534,
+                "area_frac": 0.0632,
+                "identity": "N3on",
+                "confidence": 0.6539
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.515,
+                "area_frac": 0.04,
+                "identity": "N3on",
+                "confidence": 0.5718
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 0,
+            "faces": []
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on's phone show 🥀",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "unknown"
+      },
+      "validator": "ok"
+    },
+    {
+      "clip": 4,
+      "window": "852.78s-876.95s (24.2s)",
+      "transcript": "I can't use it right now? You smell good already. Oh, thank you. OK. Yes, got to keep the mouth. No, that's for your tongue. Oh, tongue scraper? Yeah, there's another tongue scraper in there too. Oh my, clean towels for your face. I need these. Oh my God, they're so good. I need these. And then we got...",
+      "baseline_qwen_only": "N3on's item made Nevaeh react.",
+      "previous_vision_hook": "N3on did that to Nevaeh ❤️",
+      "previous_gemma_event": {
+        "visual_event": "Two people are standing near a table with fruit and papers. One person is wearing a colorful hoodie and pointing at something while the other is looking at it. The background shows a room with plants and a television.",
+        "facecam_reactions": "Nevaeh is smiling and looking at the person in the hoodie. The person in the hoodie is looking at Nevaeh with a neutral expression.",
+        "visual_actor": "unknown",
+        "visual_reactor": "Nevaeh",
+        "interaction_type": "reacted_to",
+        "confidence": "high"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "a room with a white wall and a white window",
+        "people_count": "2",
+        "visible_event": "two people are standing and looking at a green object, one person is holding a document",
+        "left_or_solo_person": "person on left is wearing a black hoodie and looking at the green object",
+        "right_or_other_people": "person on right is wearing a colorful hoodie and looking at the green object",
+        "visual_actor_position": "right",
+        "visual_reactor_position": "left",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 4.018,
+      "spatial_insightface": {
+        "max_faces": 2,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "left": {
+            "identity": "unknown",
+            "confidence": 0.0,
+            "appearances": 3
+          },
+          "center": {
+            "identity": "N3on",
+            "confidence": 0.5168,
+            "appearances": 2
+          },
+          "right": {
+            "identity": "N3on",
+            "confidence": 0.5295,
+            "appearances": 1
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.313,
+                "area_frac": 0.0085,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "center",
+                "x_center": 0.51,
+                "area_frac": 0.0126,
+                "identity": "unknown",
+                "confidence": 0.0
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.341,
+                "area_frac": 0.0106,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "center",
+                "x_center": 0.571,
+                "area_frac": 0.0239,
+                "identity": "N3on",
+                "confidence": 0.5168
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.366,
+                "area_frac": 0.01,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "right",
+                "x_center": 0.693,
+                "area_frac": 0.0221,
+                "identity": "N3on",
+                "confidence": 0.5295
+              }
+            ]
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on's reaction to something 💀",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "unknown"
+      },
+      "validator": "ok"
+    },
+    {
+      "clip": 5,
+      "window": "136.1s-164.6s (28.5s)",
+      "transcript": "High-volume scream or sudden reaction peak!",
+      "baseline_qwen_only": "N3on did that scream 😭",
+      "previous_vision_hook": "N3on's sudden scream 😭",
+      "previous_gemma_event": {
+        "visual_event": "A man in a black hoodie with a Chrome Hearts design is looking at a smartphone.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "inside a dark car",
+        "people_count": "1",
+        "visible_event": "a person is holding a smartphone and looking at the screen",
+        "left_or_solo_person": "person wearing glasses, with blonde hair, wearing a black hoodie with a pattern, holding a smartphone",
+        "right_or_other_people": "the background shows a blurry outdoor scene",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "unknown",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 3.825,
+      "spatial_insightface": {
+        "max_faces": 1,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "center": {
+            "identity": "N3on",
+            "confidence": 0.6489,
+            "appearances": 3
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.496,
+                "area_frac": 0.054,
+                "identity": "N3on",
+                "confidence": 0.6489
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.554,
+                "area_frac": 0.0611,
+                "identity": "N3on",
+                "confidence": 0.5513
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 1,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.566,
+                "area_frac": 0.0504,
+                "identity": "N3on",
+                "confidence": 0.6093
+              }
+            ]
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on's sudden scream caught everyone off guard 😭",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "UNKNOWN"
+      },
+      "validator": "unverified_directional_claim"
+    },
+    {
+      "clip": 6,
+      "window": "1786.75s-1817.5s (30.8s)",
+      "transcript": "Who's that? Oh, uh, she sings a Christmas song. Oh my god, how disre-",
+      "baseline_qwen_only": "Nevaeh's Christmas shock.",
+      "previous_vision_hook": "N3on caught Nevaeh off guard 🥀",
+      "previous_gemma_event": {
+        "visual_event": "Two people are in a car, wearing matching outfits. The man is smiling and the woman is gesturing with her hand.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "inside a dark vehicle",
+        "people_count": "2",
+        "visible_event": "two people are sitting in a vehicle, smiling and looking at the camera.",
+        "left_or_solo_person": "person on left is wearing a black and white hoodie with a chrome logo and glasses, smiling and looking at the camera.",
+        "right_or_other_people": "person on right is wearing a black and white hoodie with a chrome logo, smiling and looking at the camera, with her hand raised.",
+        "visual_actor_position": "left",
+        "visual_reactor_position": "right",
+        "visual_interaction_type": "both_reacted",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 4.488,
+      "spatial_insightface": {
+        "max_faces": 2,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "left": {
+            "identity": "N3on",
+            "confidence": 0.6099,
+            "appearances": 3
+          },
+          "right": {
+            "identity": "unknown",
+            "confidence": 0.0,
+            "appearances": 3
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.305,
+                "area_frac": 0.0321,
+                "identity": "N3on",
+                "confidence": 0.6099
+              },
+              {
+                "zone": "right",
+                "x_center": 0.778,
+                "area_frac": 0.0341,
+                "identity": "unknown",
+                "confidence": 0.0
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.285,
+                "area_frac": 0.0329,
+                "identity": "N3on",
+                "confidence": 0.5507
+              },
+              {
+                "zone": "right",
+                "x_center": 0.728,
+                "area_frac": 0.0346,
+                "identity": "unknown",
+                "confidence": 0.0
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.252,
+                "area_frac": 0.0349,
+                "identity": "N3on",
+                "confidence": 0.5584
+              },
+              {
+                "zone": "right",
+                "x_center": 0.751,
+                "area_frac": 0.0287,
+                "identity": "unknown",
+                "confidence": 0.0
+              }
+            ]
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on and Nevaeh both reacted to something funny 🥀",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "Nevaeh"
+      },
+      "validator": "ok"
+    },
+    {
+      "clip": 7,
+      "window": "1090.8s-1110.46s (19.7s)",
+      "transcript": "and then boom you got the eyes come on we gotta go okay i'm sorry all right i'm gonna put this in the back let's go chat oh my god i'm spoiled yes i feel like a spoiled brat you need to go ahead and we're gonna start working out soon so yeah that's you guys will see that on the stream because my fat ass gonna work out too no i'm fat look no my face is dead as hell come on with your skinny ass come on i'm not skinny come on oh wait 135",
+      "baseline_qwen_only": "N3on's confession made Nevaeh blush.",
+      "previous_vision_hook": "N3on's confession made Nevaeh blush ❤️",
+      "previous_gemma_event": {
+        "visual_event": "Two people are standing in a room with balloons. One person is holding a gift bag and presenting it to the other person, who is holding a white gift.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "room with balloons and a kitchen counter",
+        "people_count": "2",
+        "visible_event": "two people are standing and holding shopping bags, one person is presenting a gift to the other",
+        "left_or_solo_person": "person on the left is holding a shopping bag and presenting it to the other person",
+        "right_or_other_people": "person on the right is holding a white item and reacting to the gift",
+        "visual_actor_position": "left",
+        "visual_reactor_position": "right",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 4.009,
+      "spatial_insightface": {
+        "max_faces": 2,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "center": {
+            "identity": "N3on",
+            "confidence": 0.57,
+            "appearances": 1
+          },
+          "right": {
+            "identity": "unknown",
+            "confidence": 0.0,
+            "appearances": 4
+          },
+          "left": {
+            "identity": "N3on",
+            "confidence": 0.5856,
+            "appearances": 1
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.409,
+                "area_frac": 0.0096,
+                "identity": "N3on",
+                "confidence": 0.57
+              },
+              {
+                "zone": "right",
+                "x_center": 0.662,
+                "area_frac": 0.0219,
+                "identity": "unknown",
+                "confidence": 0.0
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "right",
+                "x_center": 0.717,
+                "area_frac": 0.0038,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "right",
+                "x_center": 0.771,
+                "area_frac": 0.0126,
+                "identity": "unknown",
+                "confidence": 0.0
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.288,
+                "area_frac": 0.0146,
+                "identity": "N3on",
+                "confidence": 0.5856
+              },
+              {
+                "zone": "right",
+                "x_center": 0.8,
+                "area_frac": 0.0184,
+                "identity": "unknown",
+                "confidence": 0.0
+              }
+            ]
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on surprised Nevaeh with a gift 💀",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "Nevaeh"
+      },
+      "validator": "ok"
+    },
+    {
+      "clip": 8,
+      "window": "3409.31s-3428.88s (19.6s)",
+      "transcript": "They're going to put their face all in your nose. In my armpit? Yes, their nose all in there. This is about to be Okay, this is a warning. People tend to fart in this position.",
+      "baseline_qwen_only": "N3on got the toilet tree, N3on got the hype 🔥",
+      "previous_vision_hook": "N3on gifted Nevaeh, who was surprised 💀",
+      "previous_gemma_event": {
+        "visual_event": "Three people are gathered outdoors at night. One man in a white shirt and a Chrome Hearts hoodie is presenting a gift to another man who is kneeling. A third man is standing nearby.",
+        "facecam_reactions": "The man in the Chrome Hearts hoodie is smiling. The kneeling man is looking at the gift with a surprised expression. The third man is looking at the scene.",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "reacted_to",
+        "confidence": "high"
+      },
+      "refined_blind_gemma_observation": {
+        "scene_setting": "outdoor wooden structure with lights, dark background",
+        "people_count": "3",
+        "visible_event": "three people are gathered around a table, one person is lying down with their head on the table, another is holding something out to the person lying down, and the third person is standing and looking at the scene",
+        "left_or_solo_person": "person on left wearing a white shirt and blue jeans, lying down with head on table",
+        "right_or_other_people": "person on right wearing a black hoodie with a graphic print, standing and looking at the scene",
+        "visual_actor_position": "right",
+        "visual_reactor_position": "left",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "refined_gemma_elapsed_s": 4.503,
+      "spatial_insightface": {
+        "max_faces": 4,
+        "confirmed_identities": [
+          "N3on"
+        ],
+        "spatial_summary": {
+          "center": {
+            "identity": "N3on",
+            "confidence": 0.5127,
+            "appearances": 4
+          },
+          "left": {
+            "identity": "unknown",
+            "confidence": 0.0,
+            "appearances": 3
+          },
+          "right": {
+            "identity": "N3on",
+            "confidence": 0.377,
+            "appearances": 1
+          }
+        },
+        "per_frame": [
+          {
+            "frame": 1,
+            "role": "setup",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "center",
+                "x_center": 0.471,
+                "area_frac": 0.0093,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "center",
+                "x_center": 0.52,
+                "area_frac": 0.0177,
+                "identity": "N3on",
+                "confidence": 0.3663
+              }
+            ]
+          },
+          {
+            "frame": 2,
+            "role": "peak",
+            "face_count": 4,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.144,
+                "area_frac": 0.0064,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "left",
+                "x_center": 0.232,
+                "area_frac": 0.0051,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "center",
+                "x_center": 0.526,
+                "area_frac": 0.0089,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "right",
+                "x_center": 0.629,
+                "area_frac": 0.0205,
+                "identity": "N3on",
+                "confidence": 0.377
+              }
+            ]
+          },
+          {
+            "frame": 3,
+            "role": "payoff",
+            "face_count": 2,
+            "faces": [
+              {
+                "zone": "left",
+                "x_center": 0.379,
+                "area_frac": 0.0063,
+                "identity": "unknown",
+                "confidence": 0.0
+              },
+              {
+                "zone": "center",
+                "x_center": 0.518,
+                "area_frac": 0.0379,
+                "identity": "N3on",
+                "confidence": 0.5127
+              }
+            ]
+          }
+        ]
+      },
+      "refined_vision_hook": "N3on shared a joke with the girls 🔥",
+      "refined_roles": {
+        "actor": "N3on",
+        "reactor": "UNKNOWN"
+      },
+      "validator": "ok"
+    }
+  ]
+}

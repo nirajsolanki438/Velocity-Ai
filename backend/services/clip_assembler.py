@@ -6,19 +6,25 @@ import re
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from backend.models.schemas import ClipJob, LayoutMode, Moment, VideoSourceType
+from backend.models.schemas import ClipConfig, ClipJob, LayoutMode, Moment, VideoSourceType
 from backend.services.media_cache import (
+    DEFAULT_WHISPER_CREATOR_HOTWORDS,
     MediaCache,
     canonical_url_key,
+    canonicalize_creator_name,
     clean_streamer_handle,
+    extract_cohosts_from_text,
+    extract_ocr_confirmed_names,
     extract_streamer_from_filename,
     extract_streamer_from_url,
     file_cache_key,
+    fix_transcript_creator_spelling,
 )
 from backend.paths import GAMEPLAY_POOL_DIR, OUTPUT_DIR, TEMP_DIR
 from backend.services.transcriber import Transcriber
@@ -102,6 +108,96 @@ class ClipAssembler:
                 or extract_streamer_from_filename(job.input.file_path)
             )
         return streamer, title
+
+    @staticmethod
+    def _parse_creator_hints(raw_hints: Optional[str]) -> List[str]:
+        if not raw_hints:
+            return []
+        found: List[str] = []
+        seen: set[str] = set()
+        for part in re.split(r"[,;\n/|]+", str(raw_hints)):
+            cleaned = clean_streamer_handle(part) or part.strip()
+            canon = canonicalize_creator_name(cleaned) or cleaned
+            if not canon or len(canon) < 2:
+                continue
+            low = canon.lower()
+            if low not in seen:
+                seen.add(low)
+                found.append(canon)
+        return found
+
+    def _resolve_cohosts_context(
+        self,
+        job: ClipJob,
+        source_path: Optional[str],
+        streamer_name: Optional[str],
+        video_title: Optional[str],
+        ocr_texts: Optional[List[str]] = None,
+        moments: Optional[List[Moment]] = None,
+        cached_meta: Optional[Dict[str, Any]] = None,
+        face_creators: Optional[List[List[str]]] = None,
+        creator_hints: Optional[str] = None,
+    ) -> List[List[str]]:
+        """Detect verified co-streamers / other people per clip from hints, metadata, face ID, title, and OCR."""
+        meta = cached_meta or {}
+        base_cohosts: List[str] = []
+        seen_base: set[str] = set()
+        main_low = (streamer_name or "").strip().lower()
+
+        def _add_base(raw_name: Optional[str]) -> None:
+            if not raw_name:
+                return
+            canon = canonicalize_creator_name(raw_name) or raw_name.strip()
+            low = canon.lower()
+            if not canon or low == main_low or low in seen_base:
+                return
+            seen_base.add(low)
+            base_cohosts.append(canon)
+
+        for hint_name in self._parse_creator_hints(creator_hints):
+            _add_base(hint_name)
+        meta_cohosts = meta.get("video_cohosts")
+        if isinstance(meta_cohosts, list):
+            for mc in meta_cohosts:
+                _add_base(str(mc))
+
+        for src_txt in (
+            video_title,
+            meta.get("video_description"),
+            Path(source_path).stem if source_path else None,
+            Path(job.input.file_path).stem if job.input.file_path else None,
+        ):
+            for name in extract_cohosts_from_text(src_txt, main_streamer=streamer_name):
+                _add_base(name)
+
+        num = len(moments or [])
+        per_clip: List[List[str]] = []
+        for idx in range(num):
+            clip_list = list(base_cohosts)
+            clip_seen = set(seen_base)
+
+            def _add_clip(raw_name: Optional[str]) -> None:
+                if not raw_name:
+                    return
+                canon = canonicalize_creator_name(raw_name) or raw_name.strip()
+                low = canon.lower()
+                if not canon or low == main_low or low in clip_seen:
+                    return
+                clip_seen.add(low)
+                clip_list.append(canon)
+
+            if face_creators and idx < len(face_creators):
+                for fc_name in face_creators[idx]:
+                    _add_clip(fc_name)
+
+            ocr_txt = ocr_texts[idx] if (ocr_texts and idx < len(ocr_texts)) else ""
+            if ocr_txt and moments:
+                seg_clean = self._strip_sensitive_from_caption((moments[idx].transcript_segment or "").strip())
+                spoken_cands = self._extract_transcript_guest_names(seg_clean, streamer_name=streamer_name)
+                for name in extract_ocr_confirmed_names(ocr_txt, spoken_cands, main_streamer=streamer_name):
+                    _add_clip(name)
+            per_clip.append(clip_list)
+        return per_clip
 
     @staticmethod
     def _is_audio_only_source(source_path: str, video_info: Optional[Dict[str, Any]] = None) -> bool:
@@ -197,7 +293,11 @@ class ClipAssembler:
         """
         try:
             source_path, transcript, video_info, cached_meta = self._prepare_pipeline(
-                job, progress_callback=progress_callback, cancel_check=cancel_check, pause_check=pause_check
+                job,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+                pause_check=pause_check,
+                generate_hooks=False,
             )
             if not job.moments:
                 return []
@@ -248,6 +348,12 @@ class ClipAssembler:
                 transcript = self.transcriber.load_transcript(str(t_path))
             elif tr_cache_key and (cached_tr := self.cache.load_transcript(tr_cache_key)) is not None:
                 transcript = cached_tr
+            if transcript:
+                resolved_streamer, resolved_title = self._resolve_streamer_context(job, source_path, cached_meta)
+                active_creators = self._collect_active_creators(
+                    job, resolved_streamer, resolved_title, cached_meta
+                )
+                fix_transcript_creator_spelling(transcript, active_creators=active_creators or None)
 
             video_info = cached_meta.get("video_info")
             if not (isinstance(video_info, dict) and video_info.get("width", 0) > 0):
@@ -271,7 +377,36 @@ class ClipAssembler:
                 progress_callback(0, "failed", f"Error: {str(e)}")
             raise
 
-    def _prepare_pipeline(self, job: ClipJob, progress_callback=None, cancel_check=None, pause_check=None):
+    def _collect_active_creators(
+        self,
+        job: ClipJob,
+        streamer_name: Optional[str],
+        video_title: Optional[str],
+        cached_meta: Optional[Dict[str, Any]],
+    ) -> List[str]:
+        meta = cached_meta or {}
+        config = job.input.clip_config
+        hint_names = self._parse_creator_hints(getattr(config, "creator_hints", None))
+        active: List[str] = []
+        for cand in (
+            ([streamer_name] if streamer_name else [])
+            + hint_names
+            + list(meta.get("video_cohosts") or [])
+            + extract_cohosts_from_text(video_title, main_streamer=streamer_name)
+        ):
+            c_name = canonicalize_creator_name(str(cand)) or str(cand).strip()
+            if c_name and c_name not in active:
+                active.append(c_name)
+        return active
+
+    def _prepare_pipeline(
+        self,
+        job: ClipJob,
+        progress_callback=None,
+        cancel_check=None,
+        pause_check=None,
+        generate_hooks: bool = True,
+    ):
         def check_cancel():
             while pause_check and pause_check():
                 if cancel_check and cancel_check():
@@ -327,15 +462,25 @@ class ClipAssembler:
         transcript_path = self.temp_dir / f"{job.id}_transcript.json"
         job.transcript_path = str(transcript_path)
         tr_cache_key = f"{src_key}_fg2" if src_key else None
+        resolved_streamer, resolved_title = self._resolve_streamer_context(job, source_path, cached_meta)
+        active_creators = self._collect_active_creators(
+            job, resolved_streamer, resolved_title, cached_meta
+        )
+        whisper_hotwords = ", ".join(
+            list(dict.fromkeys(active_creators + [h.strip() for h in DEFAULT_WHISPER_CREATOR_HOTWORDS.split(",") if h.strip()]))
+        )
+
         if transcript_path.exists():
             if progress_callback:
                 progress_callback(0.15, "assembling", "Loading cached transcript...")
             transcript = self.transcriber.load_transcript(str(transcript_path))
+            fix_transcript_creator_spelling(transcript, active_creators=active_creators or None)
             logger.info(f"Reused job transcript: {len(transcript)} segments")
         elif tr_cache_key and (cached_transcript := self.cache.load_transcript(tr_cache_key)) is not None:
             if progress_callback:
                 progress_callback(0.45, "transcribing", "Loaded cached source transcript")
             transcript = cached_transcript
+            fix_transcript_creator_spelling(transcript, active_creators=active_creators or None)
             self.transcriber.save_transcript(transcript, str(transcript_path))
             logger.info(f"Reused cached source transcript ({tr_cache_key}): {len(transcript)} segments")
         else:
@@ -363,7 +508,8 @@ class ClipAssembler:
                 progress_callback(0.15, "transcribing", "Transcribing audio...")
             transcript = self.transcriber.transcribe_long_audio(
                 str(audio_path),
-                progress_callback=lambda p, s, m: progress_callback(0.15 + p * 0.3, s, m) if progress_callback else None
+                progress_callback=lambda p, s, m: progress_callback(0.15 + p * 0.3, s, m) if progress_callback else None,
+                hotwords=whisper_hotwords,
             )
             shift_base = range_start if is_local_range else audio_url_section_offset
             if shift_base > 0.0:
@@ -408,6 +554,7 @@ class ClipAssembler:
             scan_start=det_scan_start,
             scan_end=det_scan_end,
             audio_peaks=precomputed_peaks,
+            known_participants=active_creators,
         )
         job.moments = moments
 
@@ -418,20 +565,58 @@ class ClipAssembler:
             return source_path, transcript, video_info, cached_meta
 
         check_cancel()
-        streamer_name, video_title = self._resolve_streamer_context(job, source_path, cached_meta)
-        if config.enable_hook_banner:
-            if progress_callback:
-                progress_callback(0.71, "detecting_moments", "Generating hook captions...")
-            for m in moments:
-                check_cancel()
-                if not (m.hook_text or "").strip():
-                    m.hook_text = self._make_hook(
-                        m,
-                        enable_emojis=config.enable_emojis,
-                        model=model_name,
-                        streamer_name=streamer_name,
-                        video_title=video_title,
-                    )
+        if generate_hooks and config.enable_hook_banner:
+            streamer_name, video_title = self._resolve_streamer_context(job, source_path, cached_meta)
+            vis_done = False
+            reusable_face_creators: Optional[List[List[str]]] = None
+            if (
+                bool(getattr(config, "enable_visual_hooks", False))
+                and not self._is_audio_only_source(source_path, video_info)
+            ):
+                if progress_callback:
+                    progress_callback(0.71, "detecting_moments", "Analyzing visual context for hook captions...")
+                vis_done, reusable_face_creators = self._generate_visual_hooks_for_moments(
+                    job=job,
+                    moments=moments,
+                    frame_sources=[
+                        (source_path, max(0.0, float(m.start_time)), max(float(m.start_time) + 0.5, float(m.end_time)))
+                        for m in moments
+                    ],
+                    config=config,
+                    streamer_name=streamer_name,
+                    video_title=video_title,
+                    cached_meta=cached_meta,
+                    audio_peaks=precomputed_peaks,
+                    progress_callback=progress_callback,
+                    cancel_check=check_cancel,
+                )
+
+            if not vis_done or any(not (m.hook_text or "").strip() for m in moments):
+                clip_cohosts = self._resolve_cohosts_context(
+                    job,
+                    source_path=source_path,
+                    streamer_name=streamer_name,
+                    video_title=video_title,
+                    moments=moments,
+                    cached_meta=cached_meta,
+                    face_creators=reusable_face_creators,
+                    creator_hints=getattr(config, "creator_hints", None),
+                )
+                if progress_callback:
+                    progress_callback(0.71, "detecting_moments", "Generating hook captions...")
+                generated = self._generate_hooks_for_moments(
+                    moments,
+                    enable_hook_banner=bool(config.enable_hook_banner),
+                    enable_emojis=bool(config.enable_emojis),
+                    model=model_name,
+                    streamer_name=streamer_name,
+                    video_title=video_title,
+                    clip_cohosts=clip_cohosts,
+                    cancel_check=check_cancel,
+                )
+                for idx, m in enumerate(moments):
+                    if not (m.hook_text or "").strip() and idx < len(generated) and generated[idx]:
+                        m.hook_text = generated[idx]
 
         self._unload_ollama(model=model_name)
         return source_path, transcript, video_info, cached_meta
@@ -477,25 +662,65 @@ class ClipAssembler:
             from .downloader import VideoDownloader
             sec_downloader = VideoDownloader(output_dir=str(self.temp_dir), cache=self.cache)
             vod_dur = float(job.video_duration or video_info.get("duration") or 0.0)
-            for idx, m in enumerate(moments):
-                check_cancel()
-                c_start, c_end = self._compute_clip_bounds(m, config, vod_dur, exact_bounds)
-                dl_start = max(0.0, c_start - 2.0)
-                dl_end = min(vod_dur, c_end + 2.0) if vod_dur > 0 else (c_end + 2.0)
+            bounds_list = [self._compute_clip_bounds(m, config, vod_dur, exact_bounds) for m in moments]
+            if (
+                len(moments) >= 8
+                and 0.0 < vod_dur <= 5400.0
+                and hasattr(sec_downloader, "download_full_vod_for_batch")
+            ):
                 if progress_callback:
-                    pct = 0.71 + (idx / max(1, len(moments))) * 0.06
                     progress_callback(
-                        pct,
+                        0.71,
                         "assembling",
-                        f"Fetching 1080p section {idx + 1}/{len(moments)} (skipping full VOD)...",
+                        f"Downloading 1080p stream once for {len(moments)} clips (faster than {len(moments)} section fetches)...",
                     )
-                seg_path = sec_downloader.download_clip_section(
-                    str(job.input.url), job.id, idx, dl_start, dl_end,
+                full_vod = sec_downloader.download_full_vod_for_batch(
+                    str(job.input.url),
+                    job.id,
                     cancel_check=check_cancel,
                     pause_check=pause_check,
                 )
-                seg_info = self.video_processor.probe_video(seg_path)
-                clip_sources[idx] = (seg_path, seg_info, dl_start, c_start, c_end)
+                full_info = self.video_processor.probe_video(full_vod)
+                for idx, (c_start, c_end) in enumerate(bounds_list):
+                    clip_sources[idx] = (full_vod, full_info, 0.0, c_start, c_end)
+            else:
+                dl_lock = threading.Lock()
+                done_dl = 0
+
+                def fetch_one_section(idx_and_bounds):
+                    idx, (c_start, c_end) = idx_and_bounds
+                    check_cancel()
+                    dl_start = max(0.0, c_start - 2.0)
+                    dl_end = min(vod_dur, c_end + 2.0) if vod_dur > 0 else (c_end + 2.0)
+                    seg_path = sec_downloader.download_clip_section(
+                        str(job.input.url), job.id, idx, dl_start, dl_end,
+                        cancel_check=check_cancel,
+                        pause_check=pause_check,
+                    )
+                    seg_info = self.video_processor.probe_video(seg_path)
+                    return idx, seg_path, seg_info, dl_start, c_start, c_end
+
+                if progress_callback:
+                    progress_callback(
+                        0.71,
+                        "assembling",
+                        f"Fetching {len(moments)} 1080p clip sections (skipping full VOD)...",
+                    )
+                max_dl_workers = max(1, min(3, len(moments)))
+                with ThreadPoolExecutor(max_workers=max_dl_workers) as dl_pool:
+                    futs = [dl_pool.submit(fetch_one_section, (idx, b)) for idx, b in enumerate(bounds_list)]
+                    for fut in as_completed(futs):
+                        idx, seg_path, seg_info, dl_start, c_start, c_end = fut.result()
+                        clip_sources[idx] = (seg_path, seg_info, dl_start, c_start, c_end)
+                        if progress_callback:
+                            with dl_lock:
+                                done_dl += 1
+                                pct = 0.71 + (done_dl / max(1, len(moments))) * 0.06
+                                progress_callback(
+                                    pct,
+                                    "assembling",
+                                    f"Fetched 1080p section {done_dl}/{len(moments)}...",
+                                )
             if 0 in clip_sources:
                 detect_src_path, detect_video_info, _, _, _ = clip_sources[0]
 
@@ -610,22 +835,130 @@ class ClipAssembler:
 
         model_name = (getattr(config, "ollama_model", None) or "qwen2.5:7b").strip() or "qwen2.5:7b"
         streamer_name, video_title = self._resolve_streamer_context(job, source_path, cached_meta)
-        hooks: List[Optional[str]] = []
-        for m in moments:
-            if not config.enable_hook_banner:
-                hooks.append(None)
-            elif (m.hook_text or "").strip():
-                hooks.append(m.hook_text.strip())
-            else:
-                hooks.append(
-                    self._make_hook(
-                        m,
-                        enable_emojis=config.enable_emojis,
-                        model=model_name,
-                        streamer_name=streamer_name,
-                        video_title=video_title,
-                    )
+        ocr_samples: List[tuple[str, float]] = []
+        face_windows: List[tuple[str, float, float]] = []
+        ocr_texts: List[str] = []
+        face_creators: List[List[str]] = []
+        visual_hooks_enabled = bool(getattr(config, "enable_visual_hooks", False))
+        visual_all_resolved = False
+        hooks: List[Optional[str]] = [
+            (m.hook_text.strip() if (config.enable_hook_banner and m.hook_text and m.hook_text.strip()) else None)
+            for m in moments
+        ]
+
+        if config.enable_hook_banner and any(not (m.hook_text or "").strip() for m in moments):
+            for idx, m in enumerate(moments):
+                if audio_only_url and idx in clip_sources:
+                    s_path, s_info, dl_s, c_s, c_e = clip_sources[idx]
+                    local_s = max(0.0, c_s - dl_s)
+                    local_e = max(local_s + 0.5, c_e - dl_s)
+                    local_mid = (local_s + local_e) * 0.5
+                    ocr_samples.append((s_path, local_mid))
+                    face_windows.append((s_path, local_s, local_e))
+                else:
+                    s_t = max(0.0, float(m.start_time))
+                    e_t = max(s_t + 0.5, float(m.end_time))
+                    local_mid = (s_t + e_t) * 0.5
+                    ocr_samples.append((source_path, local_mid))
+                    face_windows.append((source_path, s_t, e_t))
+
+            if visual_hooks_enabled:
+                visual_all_resolved, reused_faces = self._generate_visual_hooks_for_moments(
+                    job=job,
+                    moments=moments,
+                    frame_sources=face_windows,
+                    config=config,
+                    streamer_name=streamer_name,
+                    video_title=video_title,
+                    cached_meta=cached_meta,
+                    progress_callback=progress_callback,
+                    cancel_check=check_cancel,
                 )
+                if reused_faces is not None:
+                    face_creators = reused_faces
+
+            still_pending = any(not (m.hook_text or "").strip() for m in moments)
+            if not visual_hooks_enabled or still_pending:
+                ocr_texts = self.video_processor.ocr_clip_samples(ocr_samples)
+                if not face_creators:
+                    try:
+                        from .creator_detector import CreatorDetector
+
+                        all_cands, ch_urls = self._gather_creator_candidates(
+                            config=config,
+                            source_path=source_path,
+                            streamer_name=streamer_name,
+                            video_title=video_title,
+                            cached_meta=cached_meta,
+                        )
+                        creator_detector = CreatorDetector()
+                        face_creators = creator_detector.detect_creators_across_clip_windows(
+                            face_windows,
+                            candidate_names=all_cands,
+                            channel_urls=ch_urls or None,
+                        )
+                    except Exception as exc:
+                        logger.debug("CreatorDetector face pass skipped: %s", exc)
+
+        if not visual_hooks_enabled:
+            clip_cohosts = self._resolve_cohosts_context(
+                job,
+                source_path=source_path,
+                streamer_name=streamer_name,
+                video_title=video_title,
+                ocr_texts=ocr_texts,
+                moments=moments,
+                cached_meta=cached_meta,
+                face_creators=face_creators,
+                creator_hints=getattr(config, "creator_hints", None),
+            )
+            hooks = self._generate_hooks_for_moments(
+                moments,
+                enable_hook_banner=bool(config.enable_hook_banner),
+                enable_emojis=bool(config.enable_emojis),
+                model=model_name,
+                streamer_name=streamer_name,
+                video_title=video_title,
+                clip_cohosts=clip_cohosts,
+                cancel_check=check_cancel,
+            )
+            for idx, moment in enumerate(moments):
+                if idx < len(clip_cohosts) and clip_cohosts[idx]:
+                    merged_p = list(dict.fromkeys(([streamer_name] if streamer_name else []) + clip_cohosts[idx] + list(moment.participants or [])))
+                    moment.participants = [p for p in merged_p if p]
+                if idx < len(hooks) and hooks[idx] and not (moment.hook_text or "").strip():
+                    moment.hook_text = hooks[idx]
+        elif config.enable_hook_banner and any(not (m.hook_text or "").strip() for m in moments):
+            # Partial/unavailable visual fallback: fill ONLY still-empty hooks without overwriting existing metadata or approved hooks
+            clip_cohosts = self._resolve_cohosts_context(
+                job,
+                source_path=source_path,
+                streamer_name=streamer_name,
+                video_title=video_title,
+                ocr_texts=ocr_texts,
+                moments=moments,
+                cached_meta=cached_meta,
+                face_creators=face_creators,
+                creator_hints=getattr(config, "creator_hints", None),
+            )
+            hooks = self._generate_hooks_for_moments(
+                moments,
+                enable_hook_banner=bool(config.enable_hook_banner),
+                enable_emojis=bool(config.enable_emojis),
+                model=model_name,
+                streamer_name=streamer_name,
+                video_title=video_title,
+                clip_cohosts=clip_cohosts,
+                cancel_check=check_cancel,
+            )
+            for idx, moment in enumerate(moments):
+                if idx < len(hooks) and hooks[idx] and not (moment.hook_text or "").strip():
+                    moment.hook_text = hooks[idx]
+        if config.enable_hook_banner:
+            hooks = [
+                (m.hook_text.strip() if (m.hook_text and m.hook_text.strip()) else hooks[i])
+                for i, m in enumerate(moments)
+            ]
 
         if facecam_crop is not None and not manual_fc_override and fc_detector is None:
             try:
@@ -863,7 +1196,27 @@ class ClipAssembler:
                 transcript, clip_start, clip_end, censor=censor
             )
             if caption_segments:
-                caption_ass_path = self._write_ass_sentences(caption_segments, job.id, idx, config=config)
+                sub_vy_override = None
+                if getattr(config, "layout_mode", None) == LayoutMode.BACKGROUND_FILL:
+                    probe = src_info if (src_info and src_info.get("width") and src_info.get("height")) else None
+                    if probe is None:
+                        try:
+                            probe = self.video_processor.probe_video(source_path)
+                        except Exception:
+                            probe = None
+                    if probe:
+                        sw = max(1, int(probe.get("width") or 1920))
+                        sh = max(1, int(probe.get("height") or 1080))
+                        fg_h = max(2, int(round(sh * min(1080.0 / sw, 1920.0 / sh))))
+                        fg_top_y = (1920.0 - fg_h) / 2.0
+                        fg_bottom_y = (1920.0 + fg_h) / 2.0
+                        if fg_top_y >= 220 and fg_bottom_y <= 1680:
+                            min_sub_vy = min(0.86, (fg_bottom_y + 100.0) / 1920.0)
+                            cur_sub_vy = float(getattr(config, "subtitle_vertical_position", 0.42))
+                            sub_vy_override = max(cur_sub_vy, min_sub_vy)
+                caption_ass_path = self._write_ass_sentences(
+                    caption_segments, job.id, idx, config=config, vy_override=sub_vy_override
+                )
 
         is_kick_source = (
             job.input.source_type in (VideoSourceType.KICK, VideoSourceType.LOCAL)
@@ -1003,12 +1356,17 @@ class ClipAssembler:
         job_id: str,
         idx: int,
         config=None,
+        vy_override: Optional[float] = None,
     ) -> str:
         """Generate ASS subtitle file with sentence-based cues."""
         ass_path = self.temp_dir / f"{job_id}_clip{idx+1}_subs.ass"
         font = getattr(config, 'subtitle_font', 'Arial') if config else 'Arial'
         fs = int(getattr(config, 'subtitle_font_size', 40) if config else 40)
-        vy = float(getattr(config, 'subtitle_vertical_position', 0.75) if config else 0.75)
+        vy = float(
+            vy_override
+            if vy_override is not None else
+            (getattr(config, 'subtitle_vertical_position', 0.75) if config else 0.75)
+        )
         opacity = float(getattr(config, 'subtitle_bg_opacity', 0.6) if config else 0.6)
         style = getattr(config, 'subtitle_style', 'box') if config else 'box'
         censor = bool(getattr(config, 'censor_profanity', True)) if config else True
@@ -1267,6 +1625,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         cleaned = cls._EMOJI_SCAN_RE.sub(_repl, text)
         # Remove any orphan variation selectors / ZWJ left behind
         cleaned = re.sub(r"(?<!\u2764)[\ufe0f\u200d]", "", cleaned)
+        cleaned = re.sub(r"[,:;]+\s*([\U00010000-\U0010ffff\u2600-\u27bf])", r" \1", cleaned)
+        cleaned = re.sub(r"([A-Za-z0-9!?])([\U00010000-\U0010ffff\u2600-\u27bf])", r"\1 \2", cleaned)
+        cleaned = re.sub(r"[,:;]+$", "", cleaned)
         cleaned = re.sub(r"\s+([,.!?])", r"\1", cleaned)
         cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
         return cleaned
@@ -1314,10 +1675,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if len(words) >= 4:
             snippet = ' '.join(words[:10]).rstrip(',;:') + '...'
             return snippet[0].upper() + snippet[1:]
-        clean_desc = ClipAssembler._strip_sensitive_from_caption((moment.description or '').strip())
+        clean_desc = ClipAssembler._clean_hook_description(moment.description)
         if len(clean_desc.split()) >= 3:
             return clean_desc[0].upper() + clean_desc[1:]
         return "Watch this gaming moment!"
+
+    _GENERIC_DESC_RE = re.compile(
+        r"^(?:"
+        r"(?:loud|calm|funny|insane|crazy|epic|hype|random|wild)\s+(?:hype\s+|menu\s+)?(?:reaction|moment|talk|clip|banter|gameplay)s?"
+        r"|high\s+energy\s+highlight(?:\s+clip)?"
+        r"|3-6\s+word\s+summary.*"
+        r")[.!]?$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _clean_hook_description(cls, raw_desc: Optional[str]) -> str:
+        desc = cls._strip_sensitive_from_caption((raw_desc or "").strip())
+        if not desc or cls._GENERIC_DESC_RE.match(desc):
+            return ""
+        return desc
 
     _NON_GUEST_WORDS = frozenset({
         "i", "im", "ive", "ill", "id", "god", "jesus", "lord", "bro", "bruh", "chat",
@@ -1329,6 +1706,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         "liberty", "america", "american", "usa", "uk", "youtube", "twitch", "kick",
         "tiktok", "discord", "instagram", "twitter", "reddit", "xbox", "playstation",
         "sony", "nintendo", "steam", "pc", "ai", "npc", "fps", "hud", "afk", "vip",
+        "hawaii", "honolulu", "miami", "florida", "california", "texas", "york", "vegas", "dubai",
+        "london", "paris", "tokyo", "india", "canada", "mexico", "australia", "europe", "asia",
+        "times", "square", "starbucks", "rodeo", "target", "walmart", "mcdonalds", "chipotle",
+        "uber", "lyft", "iphone", "chicago", "atlanta", "seattle", "boston", "orlando", "ohio",
+        "nobu", "innout", "wingstop", "canes", "chickfila",
         "police", "cops", "cop", "fbi", "swat", "sir", "miss", "mr", "mrs", "dr",
         "coach", "boss", "king", "queen", "dad", "mom", "mommy", "daddy", "christmas",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
@@ -1367,20 +1749,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 found.append(raw)
         return found
 
-    def _make_hook(
+    def _hook_prompt_rules(
         self,
-        moment: Moment,
-        enable_emojis: bool = True,
-        model: str = "qwen2.5:7b",
-        streamer_name: Optional[str] = None,
-        video_title: Optional[str] = None,
-    ) -> Optional[str]:
-        """Generate a clean, contextual hook caption using only the main streamer when known (never guest names or guesses)."""
-        seg = self._strip_sensitive_from_caption((moment.transcript_segment or '').strip())
-        desc = self._strip_sensitive_from_caption((moment.description or '').strip())
-        if not seg and not desc:
-            return "Watch this gaming moment!"
-
+        enable_emojis: bool,
+        streamer_name: Optional[str],
+        guest_names: List[str],
+        cohosts: Optional[List[str]] = None,
+    ) -> str:
+        """Build shared hook prompt rules so single and batched generation enforce identical quality."""
         emoji_rule = (
             "- Optional: include 1 to 2 relevant emojis ONLY from this exact 7-emoji set "
             "(NEVER use any emoji outside this list): "
@@ -1389,28 +1765,323 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if enable_emojis else
             "- Do NOT include any emojis."
         )
+        cohost_list = [c for c in (cohosts or []) if c]
+        cohost_low = {c.lower() for c in cohost_list}
+        unverified_guests = [g for g in guest_names if g.lower() not in cohost_low]
+        forbidden_rule = (
+            f"- FORBIDDEN GUEST NAMES (NEVER write these words): {', '.join(unverified_guests)}.\n"
+            if unverified_guests else ""
+        )
+        if cohost_list:
+            cohost_names_str = ", ".join(cohost_list)
+            people_rule = (
+                f"- CONFIRMED OTHER CREATORS / PEOPLE ON STREAM: {cohost_names_str}.\n"
+                f"- Distinguish who performed the action (actor) and who reacted (reactor) from the speaker turns & setup context.\n"
+                f"- Use natural Mixed Case (NOT ALL CAPS) punchy phrasing when clearly supported, e.g.:\n"
+                f"  '{streamer_name or cohost_list[0]} did that 😭', '{streamer_name or cohost_list[0]} did that to {cohost_list[0]} 💀', "
+                f"'{cohost_list[0]}'s reaction to {streamer_name or 'that'} 😭', '{streamer_name or cohost_list[0]} caught {cohost_list[0]} off guard'.\n"
+                f"- NEVER invent or guess any unverified person outside those confirmed participants; if speaker attribution is unclear, write a great reaction hook without guessing names.\n"
+            )
+        else:
+            people_rule = (
+                f"- NEVER mention any guest, friend, teammate, or other person's name from the transcript (leave guest names out completely). "
+                f"(BAD: '{streamer_name} yells at Dave for crashing' or 'Dave hits a crazy stunt' -> "
+                f"GOOD: '{streamer_name} did that 😭' or 'Nobody was expecting that 😭')\n"
+                f"- ONLY mention '{streamer_name}' when the clip is clearly {streamer_name}'s own moment/reaction; otherwise leave ALL people's names out.\n"
+                if streamer_name else
+                "- NEVER mention any person's name from the transcript or invent a name "
+                "(BAD: 'Dave hits a crazy stunt' -> GOOD: 'Nobody was expecting that 😭').\n"
+            )
+        return (
+            "STRICT RULES:\n"
+            "- Keep wording 100% clean: NEVER include profanity, swear words, slurs, or censored f*** words.\n"
+            f"{forbidden_rule}"
+            f"{people_rule}"
+            "- NEVER invent or guess any person's name or unsupported interaction.\n"
+            "- Write in natural Mixed Case (never ALL CAPS). 3-10 words maximum. Short, natural, viral streamer hook.\n"
+            "- Do NOT force game names (e.g. GTA 6) into every caption unless essential.\n"
+            "- NEVER invent outcomes or facts not in the transcript.\n"
+            f"{emoji_rule}"
+        )
+
+    @staticmethod
+    def _mentions_forbidden_guest(text: str, guest_names: List[str]) -> bool:
+        return any(
+            re.search(rf"\b{re.escape(g)}(?:'s)?\b", text, re.IGNORECASE)
+            for g in guest_names
+        )
+
+    def _build_clip_interaction_context(
+        self,
+        moment: Moment,
+        streamer_name: Optional[str],
+        cohost_list: List[str],
+    ) -> str:
+        """Format setup/action turns, clip reaction turns, and speaker mapping for local Ollama reasoning."""
+        turns = list(getattr(moment, "speaker_turns", None) or [])
+        seg = self._strip_sensitive_from_caption((moment.transcript_segment or "").strip())
+        desc = self._clean_hook_description(moment.description)
+
+        spk_hints: Dict[str, str] = {}
+        if streamer_name:
+            spk_hints["SPK_0"] = f"Speaker A ({streamer_name}, primary)"
+        else:
+            spk_hints["SPK_0"] = "Speaker A (primary voice)"
+        if len(cohost_list) == 1:
+            spk_hints["SPK_1"] = f"Speaker B ({cohost_list[0]})"
+        elif len(cohost_list) > 1:
+            spk_hints["SPK_1"] = f"Speaker B (one of: {', '.join(cohost_list[:3])})"
+        else:
+            spk_hints["SPK_1"] = "Speaker B (other voice)"
+
+        setup_lines: List[str] = []
+        clip_lines: List[str] = []
+        for raw_turn in turns:
+            m_t = re.match(r"^\[([0-9.]+s)\|(setup|clip)\|([^\]]+)\]\s*(.+)$", str(raw_turn))
+            if not m_t:
+                continue
+            ts_lbl, phase, spk_raw, line_txt = m_t.groups()
+            clean_txt = self._strip_sensitive_from_caption(line_txt.strip())
+            if not clean_txt:
+                continue
+            spk_lbl = spk_hints.get(spk_raw, "Unknown speaker" if spk_raw == "UNKNOWN" else spk_raw)
+            formatted = f"[{ts_lbl} {spk_lbl}]: {clean_txt}"
+            if phase == "setup":
+                setup_lines.append(formatted)
+            else:
+                clip_lines.append(formatted)
+
+        parts: List[str] = []
+        if cohost_list:
+            parts.append(f"  Confirmed Other Creators / Faces: {', '.join(cohost_list)}")
+        if setup_lines:
+            parts.append("  Setup / Trigger Turns (before reaction):\n    " + "\n    ".join(setup_lines[-3:]))
+        if clip_lines:
+            parts.append("  Clip Turns:\n    " + "\n    ".join(clip_lines[:7]))
+        elif seg:
+            parts.append(f"  Transcript: {seg[:420]}")
+        if desc:
+            parts.append(f"  Context Note: {desc[:150]}")
+        return "\n".join(parts)
+
+    def _generate_hooks_for_moments(
+        self,
+        moments: List[Moment],
+        enable_hook_banner: bool = True,
+        enable_emojis: bool = True,
+        model: str = "qwen2.5:7b",
+        streamer_name: Optional[str] = None,
+        video_title: Optional[str] = None,
+        clip_cohosts: Optional[List[List[str]]] = None,
+        cancel_check=None,
+    ) -> List[Optional[str]]:
+        """Generate participant-aware hook captions 100% locally using Ollama batches (6/request)."""
+        if not enable_hook_banner:
+            return [None] * len(moments)
+
+        hooks: List[Optional[str]] = [None] * len(moments)
+        pending: List[int] = []
+        for idx, m in enumerate(moments):
+            preset = (m.hook_text or "").strip()
+            if preset:
+                hooks[idx] = preset
+            else:
+                pending.append(idx)
+
+        if not pending:
+            return hooks
+
+        batch_size = 6
+        ollama_down = False
+        for start_i in range(0, len(pending), batch_size):
+            if cancel_check and cancel_check():
+                raise RuntimeError("Job cancelled by user")
+            chunk_indices = pending[start_i:start_i + batch_size]
+            if len(chunk_indices) <= 1 or ollama_down:
+                for idx in chunk_indices:
+                    ch_list = clip_cohosts[idx] if (clip_cohosts and idx < len(clip_cohosts)) else None
+                    hooks[idx] = (
+                        self._fallback_hook_text(moments[idx])
+                        if ollama_down else
+                        self._make_hook(
+                            moments[idx],
+                            enable_emojis=enable_emojis,
+                            model=model,
+                            streamer_name=streamer_name,
+                            video_title=video_title,
+                            cohosts=ch_list,
+                        )
+                    )
+                continue
+
+            batch_cohosts = [
+                (clip_cohosts[i] if (clip_cohosts and i < len(clip_cohosts)) else [])
+                for i in chunk_indices
+            ]
+            batch_out, hit_conn_err = self._make_hooks_batch(
+                [moments[i] for i in chunk_indices],
+                enable_emojis=enable_emojis,
+                model=model,
+                streamer_name=streamer_name,
+                video_title=video_title,
+                batch_cohosts=batch_cohosts,
+            )
+            if hit_conn_err:
+                ollama_down = True
+            for local_i, global_idx in enumerate(chunk_indices):
+                cand = batch_out[local_i]
+                if cand:
+                    hooks[global_idx] = cand
+                elif ollama_down:
+                    hooks[global_idx] = self._fallback_hook_text(moments[global_idx])
+                else:
+                    ch_list = clip_cohosts[global_idx] if (clip_cohosts and global_idx < len(clip_cohosts)) else None
+                    hooks[global_idx] = self._make_hook(
+                        moments[global_idx],
+                        enable_emojis=enable_emojis,
+                        model=model,
+                        streamer_name=streamer_name,
+                        video_title=video_title,
+                        cohosts=ch_list,
+                    )
+        return hooks
+
+    def _make_hooks_batch(
+        self,
+        moments_batch: List[Moment],
+        enable_emojis: bool = True,
+        model: str = "qwen2.5:7b",
+        streamer_name: Optional[str] = None,
+        video_title: Optional[str] = None,
+        batch_cohosts: Optional[List[List[str]]] = None,
+    ) -> tuple[List[Optional[str]], bool]:
+        """Generate up to 6 clean hook captions in one Ollama request."""
+        results: List[Optional[str]] = [None] * len(moments_batch)
+        all_guests: List[str] = []
+        seen_guests: set[str] = set()
+        merged_cohosts: List[str] = []
+        seen_cohosts: set[str] = set()
+        items_text: List[str] = []
+        per_guests: List[List[str]] = []
+
+        for pos, moment in enumerate(moments_batch):
+            c_list = batch_cohosts[pos] if (batch_cohosts and pos < len(batch_cohosts)) else []
+            c_low = {c.lower() for c in c_list}
+            for c in c_list:
+                if c.lower() not in seen_cohosts:
+                    seen_cohosts.add(c.lower())
+                    merged_cohosts.append(c)
+
+            seg = self._strip_sensitive_from_caption((moment.transcript_segment or '').strip())
+            desc = self._clean_hook_description(moment.description)
+            turns = getattr(moment, "speaker_turns", None) or []
+            if not seg and not desc and not turns:
+                results[pos] = "Watch this moment!"
+                per_guests.append([])
+                continue
+            raw_g = self._extract_transcript_guest_names(seg, streamer_name=streamer_name)
+            g_list = [g for g in raw_g if g.lower() not in c_low]
+            per_guests.append(g_list)
+            for g in g_list:
+                if g.lower() not in seen_guests:
+                    seen_guests.add(g.lower())
+                    all_guests.append(g)
+            ctx_block = self._build_clip_interaction_context(moment, streamer_name, c_list)
+            items_text.append(f"Clip {pos + 1}:\n{ctx_block}")
+
+        if not items_text:
+            return results, False
+
+        rules = self._hook_prompt_rules(enable_emojis, streamer_name, all_guests, cohosts=merged_cohosts)
         name_line = (
             f"Detected Main Streamer: {streamer_name}\n"
             if streamer_name else
             "Detected Main Streamer: Unknown\n"
         )
-        title_line = f"Stream Title: {video_title[:120]}\n" if video_title else ""
-        guest_names = self._extract_transcript_guest_names(seg, streamer_name=streamer_name)
-        forbidden_rule = (
-            f"- FORBIDDEN GUEST NAMES (NEVER write these words): {', '.join(guest_names)}.\n"
-            if guest_names else ""
+        title_line = f"Stream Title / Filename: {video_title[:120]}\n" if video_title else ""
+        prompt = (
+            f"You are a viral gaming & IRL clip hook writer. For EACH of the {len(moments_batch)} clips below:\n"
+            f"1) Identify who acted/triggered the moment (actor) and who reacted (reactor) using speaker labels & setup turns.\n"
+            f"2) Write ONE punchy Mixed-Case hook caption (3-10 words).\n"
+            f"{rules}\n\n"
+            f"{name_line}"
+            f"{title_line}"
+            + "\n".join(items_text)
+            + '\n\nRespond ONLY with valid JSON: {"hooks": [{"id": 1, "actor": "...", "reactor": "...", "hook": "..."}, ...]}'
         )
+        try:
+            payload = json.dumps({
+                "model": model or "qwen2.5:7b",
+                "prompt": prompt,
+                "stream": False,
+                "format": "json",
+                "keep_alive": "2m",
+                "options": {
+                    "temperature": 0.3,
+                    "num_predict": min(560, 95 * len(moments_batch)),
+                    "num_ctx": 2560,
+                },
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                "http://127.0.0.1:11434/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw_obj = json.loads(resp.read().decode('utf-8'))
+                text = (raw_obj.get("response") or "").strip()
+                parsed = json.loads(text) if text.startswith("{") else {}
+                hook_items = parsed.get("hooks") if isinstance(parsed, dict) else None
+                if isinstance(hook_items, list):
+                    for item in hook_items:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            idx_1 = int(item.get("id", -1)) - 1
+                        except (TypeError, ValueError):
+                            continue
+                        if 0 <= idx_1 < len(moments_batch) and results[idx_1] is None:
+                            cleaned = self._clean_hook_text(str(item.get("hook") or ""), enable_emojis=enable_emojis)
+                            if cleaned and not self._mentions_forbidden_guest(cleaned, per_guests[idx_1]):
+                                results[idx_1] = cleaned
+                                actor = str(item.get("actor") or "").strip()
+                                reactor = str(item.get("reactor") or "").strip()
+                                if actor or reactor:
+                                    moments_batch[idx_1].interaction_summary = f"actor={actor or 'unknown'}, reactor={reactor or 'unknown'}"
+        except Exception as exc:
+            logger.warning("Batched hook generation failed (%s); falling back", exc)
+            return results, True
+        return results, False
 
-        guest_example_rule = (
-            f"- NEVER mention any guest, friend, teammate, or other person's name from the transcript (leave guest names out completely). "
-            f"(BAD: '{streamer_name} yells at Dave for crashing' or 'Dave hits a crazy stunt' -> "
-            f"GOOD: '{streamer_name} loses it over that crash!' or 'Crazy stunt leaves everyone stunned!')\n"
-            f"- ONLY mention '{streamer_name}' when the clip is clearly {streamer_name}'s own moment/reaction. "
-            f"If a guest/another person is the speaker or main focus, leave ALL people's names out completely.\n"
+    def _make_hook(
+        self,
+        moment: Moment,
+        enable_emojis: bool = True,
+        model: str = "qwen2.5:7b",
+        streamer_name: Optional[str] = None,
+        video_title: Optional[str] = None,
+        cohosts: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        """Generate a clean, participant-aware local hook caption using main streamer + verified co-hosts/speakers."""
+        seg = self._strip_sensitive_from_caption((moment.transcript_segment or '').strip())
+        desc = self._clean_hook_description(moment.description)
+        turns = getattr(moment, "speaker_turns", None) or []
+        if not seg and not desc and not turns:
+            return "Watch this moment!"
+
+        cohost_list = [c for c in (cohosts or []) if c]
+        cohost_low = {c.lower() for c in cohost_list}
+        name_line = (
+            f"Detected Main Streamer: {streamer_name}\n"
             if streamer_name else
-            "- NEVER mention any person's name from the transcript or invent a name "
-            "(BAD: 'Dave hits a crazy stunt' -> GOOD: 'Crazy stunt leaves everyone stunned!').\n"
+            "Detected Main Streamer: Unknown\n"
         )
+        title_line = f"Stream Title / Filename: {video_title[:120]}\n" if video_title else ""
+        raw_guests = self._extract_transcript_guest_names(seg, streamer_name=streamer_name)
+        guest_names = [g for g in raw_guests if g.lower() not in cohost_low]
+        rules = self._hook_prompt_rules(enable_emojis, streamer_name, guest_names, cohosts=cohost_list)
+        ctx_block = self._build_clip_interaction_context(moment, streamer_name, cohost_list)
+
         for attempt in range(2):
             try:
                 temp = 0.35 if attempt == 0 else 0.15
@@ -1419,23 +2090,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     if attempt > 0 and guest_names else ""
                 )
                 prompt = (
-                    "You are a gaming clip hook generator. Given a transcript from a stream clip, "
-                    "create a short, natural hook caption (5-12 words).\n"
-                    "STRICT RULES:\n"
-                    "- Keep wording 100% clean: NEVER include profanity, swear words, slurs, or censored f*** words.\n"
-                    f"{forbidden_rule}"
-                    f"{guest_example_rule}"
+                    "You are a viral gaming & IRL clip hook writer. Identify who performed the action and who reacted, "
+                    "then create one short Mixed-Case hook caption (3-10 words).\n"
+                    f"{rules}\n"
                     f"{retry_note}"
-                    "- NEVER invent or guess any person's name.\n"
-                    "- Do NOT force the game name (e.g. GTA 6) into every caption unless essential for the joke/reaction.\n"
-                    "- NEVER invent outcomes, victories, or conclusions not in the transcript.\n"
-                    "- Use proper capitalization and punctuation. 5-12 words maximum. One concise sentence.\n"
-                    f"{emoji_rule}\n"
                     "Respond with ONLY the hook text, nothing else.\n\n"
                     f"{name_line}"
                     f"{title_line}"
-                    f"Transcript: {seg[:600]}\n"
-                    f"Description: {desc[:200]}"
+                    f"Clip Context:\n{ctx_block}"
                 )
                 payload = json.dumps({
                     "model": model or "qwen2.5:7b",
@@ -1453,10 +2115,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     result = json.loads(resp.read().decode('utf-8'))
                     cleaned = self._clean_hook_text(result.get("response", ""), enable_emojis=enable_emojis)
                     if cleaned:
-                        if any(
-                            re.search(rf"\b{re.escape(g)}(?:'s)?\b", cleaned, re.IGNORECASE)
-                            for g in guest_names
-                        ):
+                        if self._mentions_forbidden_guest(cleaned, guest_names):
                             logger.warning(f"Rejected hook mentioning guest name on attempt {attempt+1}: {cleaned}")
                             continue
                         return cleaned
@@ -1464,6 +2123,131 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 logger.warning(f"Ollama hook generation attempt {attempt+1} failed: {e}")
 
         return self._fallback_hook_text(moment)
+
+    def _gather_creator_candidates(
+        self,
+        config: ClipConfig,
+        source_path: Optional[str],
+        streamer_name: Optional[str],
+        video_title: Optional[str],
+        cached_meta: Optional[Dict[str, Any]],
+    ) -> tuple[List[str], Dict[str, str]]:
+        """Collect candidate creator names + channel URLs strictly for local face reference lookup."""
+        hint_cands = self._parse_creator_hints(getattr(config, "creator_hints", None))
+        meta_cands = list(cached_meta.get("video_cohosts") or []) if isinstance(cached_meta, dict) else []
+        title_cands = extract_cohosts_from_text(video_title, main_streamer=streamer_name)
+        file_cands = extract_cohosts_from_text(
+            Path(source_path).stem if source_path else None, main_streamer=streamer_name
+        )
+        all_cands: List[str] = []
+        for c in (([streamer_name] if streamer_name else []) + hint_cands + meta_cands + title_cands + file_cands):
+            if c and c not in all_cands:
+                all_cands.append(c)
+        ch_urls: Dict[str, str] = {}
+        if streamer_name and isinstance(cached_meta, dict) and cached_meta.get("channel_url"):
+            ch_urls[streamer_name] = str(cached_meta["channel_url"])
+        return all_cands, ch_urls
+
+    def _generate_visual_hooks_for_moments(
+        self,
+        job: ClipJob,
+        moments: List[Moment],
+        frame_sources: List[tuple[str, float, float]],
+        config: ClipConfig,
+        streamer_name: Optional[str],
+        video_title: Optional[str],
+        cached_meta: Optional[Dict[str, Any]],
+        audio_peaks: Optional[List[float]] = None,
+        progress_callback=None,
+        cancel_check=None,
+    ) -> tuple[bool, Optional[List[List[str]]]]:
+        """
+        Run strictly grounded visual hook pipeline ONCE per pending moment.
+        Never overwrites existing hook_text, moment.participants, or moment.interaction_summary.
+        Returns (all_resolved_ok, reusable_face_creators_per_moment).
+        """
+        pending_indices = [
+            i for i, m in enumerate(moments)
+            if not (m.hook_text or "").strip() and not bool(getattr(m, "visual_analyzed", False))
+        ]
+        if not pending_indices:
+            return True, None
+
+        vis_frames_dir = self.temp_dir / f"{job.id}_vis_frames"
+        reusable_faces: Optional[List[List[str]]] = None
+        try:
+            from .creator_detector import CreatorDetector
+            from .visual_hook_composer import VisualHookComposer
+
+            src_for_cands = frame_sources[0][0] if frame_sources else job.source_video_path
+            all_cands, ch_urls = self._gather_creator_candidates(
+                config=config,
+                source_path=src_for_cands,
+                streamer_name=streamer_name,
+                video_title=video_title,
+                cached_meta=cached_meta,
+            )
+            text_model = (getattr(config, "ollama_model", None) or "qwen2.5:7b").strip() or "qwen2.5:7b"
+            vision_model = (getattr(config, "visual_hook_model", None) or "gemma3:4b").strip() or "gemma3:4b"
+
+            composer = VisualHookComposer(
+                vision_model=vision_model,
+                text_model=text_model,
+            )
+            vis_res = composer.generate_visual_hooks(
+                moments=moments,
+                frame_sources=frame_sources,
+                pending_indices=pending_indices,
+                creator_detector=CreatorDetector(),
+                candidate_names=all_cands,
+                channel_urls=ch_urls or None,
+                enable_emojis=bool(config.enable_emojis),
+                audio_peaks=audio_peaks,
+                temp_frames_dir=vis_frames_dir,
+                sanitize_fn=self._strip_sensitive_from_caption,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+            )
+
+            conf_map = vis_res.get("confirmed_creators_per_moment") or {}
+            if conf_map:
+                reusable_faces = [list(conf_map.get(i, [])) for i in range(len(moments))]
+
+            if not vis_res.get("vision_available"):
+                return False, reusable_faces
+
+            hooks_map = vis_res.get("hooks") or {}
+            vis_ids_map = vis_res.get("visual_identities") or {}
+            vis_inter_map = vis_res.get("visual_interactions") or {}
+            analyzed_set = vis_res.get("analyzed_indices") or set()
+
+            for idx in pending_indices:
+                m = moments[idx]
+                if idx in vis_ids_map and not m.visual_identities:
+                    m.visual_identities = list(vis_ids_map[idx])
+                if idx in vis_inter_map and not m.visual_interaction_summary:
+                    m.visual_interaction_summary = str(vis_inter_map[idx])
+                if idx in analyzed_set:
+                    m.visual_analyzed = True
+                if idx in hooks_map and hooks_map[idx] and not (m.hook_text or "").strip():
+                    m.hook_text = hooks_map[idx]
+
+            all_ok = all(
+                bool((moments[i].hook_text or "").strip())
+                for i in pending_indices
+            )
+            return all_ok, reusable_faces
+        except Exception as exc:
+            if "cancel" in str(exc).lower():
+                raise
+            logger.warning("Visual hook pipeline fell back after error: %s", exc)
+            return False, reusable_faces
+        finally:
+            if vis_frames_dir.exists():
+                try:
+                    shutil.rmtree(vis_frames_dir, ignore_errors=True)
+                except Exception:
+                    pass
 
     @staticmethod
     def _unload_ollama(model: str = "qwen2.5:7b"):
@@ -1487,6 +2271,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if f.name == f"{job_id}_transcript.json":
                 continue
             try:
-                f.unlink()
+                if f.is_dir():
+                    shutil.rmtree(f, ignore_errors=True)
+                else:
+                    f.unlink()
             except OSError:
                 pass

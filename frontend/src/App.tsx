@@ -229,6 +229,9 @@ export default function App() {
     'gemma2:9b',
   ]);
   const [topicFocus, setTopicFocus] = useState<string>(p0.topicFocus ?? '');
+  const [creatorHints, setCreatorHints] = useState<string>(
+    p0.creatorHints ?? '',
+  );
   const [reviewBeforeRender, setReviewBeforeRender] = useState<boolean>(
     p0.reviewBeforeRender ?? false,
   );
@@ -743,6 +746,7 @@ export default function App() {
           renderQuality,
           ollamaModel,
           topicFocus,
+          creatorHints,
           reviewBeforeRender,
           subtitleFont,
           subtitleFontSize,
@@ -779,6 +783,7 @@ export default function App() {
     renderQuality,
     ollamaModel,
     topicFocus,
+    creatorHints,
     reviewBeforeRender,
     subtitleFont,
     subtitleFontSize,
@@ -1189,6 +1194,9 @@ export default function App() {
         if (topicFocus.trim()) {
           fd.append('topic_focus', topicFocus.trim());
         }
+        if (creatorHints.trim()) {
+          fd.append('creator_hints', creatorHints.trim());
+        }
         fd.append('enable_custom_gameplay', String(useCustomGp));
         fd.append(
           'kick_full_frame_streamer',
@@ -1300,6 +1308,7 @@ export default function App() {
     colorPop,
     ollamaModel,
     topicFocus,
+    creatorHints,
     kickFullFrameStreamer,
     kickStreamerOverlay,
     localKickLayerEnabled,
@@ -3371,6 +3380,16 @@ export default function App() {
                           placeholder="e.g. clutch, rage, funny ban, headshot"
                           value={topicFocus}
                           onChange={(e) => setTopicFocus(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-label full-span">
+                        Creator Name Hints (Optional)
+                        <input
+                          className="field-input"
+                          type="text"
+                          placeholder="e.g. N3on, Nevaeh, Adin Ross"
+                          value={creatorHints}
+                          onChange={(e) => setCreatorHints(e.target.value)}
                         />
                       </label>
                     </div>

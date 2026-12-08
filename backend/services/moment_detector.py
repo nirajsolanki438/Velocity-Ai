@@ -54,6 +54,7 @@ class MomentDetector:
         scan_start: float = 0.0,
         scan_end: Optional[float] = None,
         audio_peaks: Optional[List[float]] = None,
+        known_participants: Optional[List[str]] = None,
     ) -> List[Moment]:
         """Detect interesting moments using rule-based signals, audio loudness spikes, + Ollama."""
         while pause_check and pause_check():
@@ -95,8 +96,8 @@ class MomentDetector:
                 progress_callback(1.0, "detecting_moments", "Detected 0 moments")
             return []
 
-        # Prioritize top rule-scored candidates before invoking Ollama so long VODs stay fast
-        max_ai_candidates = max(int(getattr(config, 'target_count', 10)) * 3, 15)
+        # Prioritize top rule-scored candidates before invoking Ollama so long/30-clip VODs stay fast
+        max_ai_candidates = min(max(int(getattr(config, 'target_count', 10)) * 3, 24), 60)
         candidates_sorted = sorted(candidates, key=lambda c: c['score'], reverse=True)[:max_ai_candidates]
         candidates_sorted.sort(key=lambda c: c['start'])
 
@@ -108,7 +109,7 @@ class MomentDetector:
             )
 
         moments: List[Moment] = []
-        batch_size = 5
+        batch_size = 6
         total_batches = max(1, (len(candidates_sorted) - 1) // batch_size + 1)
 
         for i in range(0, len(candidates_sorted), batch_size):
@@ -126,7 +127,13 @@ class MomentDetector:
                     "detecting_moments",
                     f"AI analyzing batch {i // batch_size + 1}/{total_batches}",
                 )
-            batch_moments = self._analyze_batch(batch, transcript, config, video_duration)
+            batch_moments = self._analyze_batch(
+                batch,
+                transcript,
+                config,
+                video_duration,
+                known_participants=known_participants,
+            )
             moments.extend(batch_moments)
 
         moments = self._rank_and_filter(moments, config, video_duration)
@@ -304,11 +311,12 @@ class MomentDetector:
                     'reasons': reasons or ['speech_segment'],
                 })
 
-        merged = self._merge_candidates(candidates, gap_threshold=10.0, max_span=max_dur)
+        merge_span = min(max_dur, max(min_dur + 6.0, min_dur + (max_dur - min_dur) * 0.45))
+        merged = self._merge_candidates(candidates, gap_threshold=4.5, max_span=merge_span)
 
         # Inject pure audio-scream / high-reaction peaks missed by speech-only rules
         if peaks:
-            win_len = min(max_dur, max(min_dur, (min_dur + max_dur) * 0.55))
+            win_len = min(max_dur, max(min_dur + 3.0, min_dur + (max_dur - min_dur) * 0.30))
             for pt in peaks:
                 if not any((c['start'] - 6.0) <= pt <= (c['end'] + 6.0) for c in merged):
                     p_s = max(eff_start, pt - win_len * 0.4)
@@ -436,12 +444,43 @@ class MomentDetector:
         merged.append(current)
         return merged
 
+    @staticmethod
+    def _extract_speaker_turns(
+        transcript: Optional[List[Dict]],
+        start_t: float,
+        end_t: float,
+        pre_pad: float = 18.0,
+        max_lines: int = 12,
+    ) -> List[str]:
+        """Collect speaker-labeled setup + clip turns cleanly without dropping pre-clip action."""
+        if not transcript:
+            return []
+        win_s = max(0.0, float(start_t) - pre_pad)
+        turns: List[str] = []
+        for seg in transcript:
+            st = float(seg.get('start', 0) or 0)
+            en = float(seg.get('end', st) or st)
+            if en < win_s or st > float(end_t) + 2.0:
+                continue
+            txt = str(seg.get('text', '') or '').strip()
+            if not txt:
+                continue
+            spk = str(seg.get('speaker_id') or 'UNKNOWN').strip() or 'UNKNOWN'
+            phase = "setup" if en < float(start_t) else "clip"
+            turns.append(f"[{st:.1f}s|{phase}|{spk}] {txt[:180]}")
+        if len(turns) > max_lines:
+            setup = [t for t in turns if "|setup|" in t][-3:]
+            in_clip = [t for t in turns if "|clip|" in t][: max(1, max_lines - len(setup))]
+            turns = setup + in_clip
+        return turns
+
     def _analyze_batch(
         self,
         batch: List[Dict],
         transcript: List[Dict],
         config=None,
         video_duration: float = 0.0,
+        known_participants: Optional[List[str]] = None,
     ) -> List[Moment]:
         """Analyze a batch of candidate moments in one Ollama request with per-item fallback."""
         if not batch:
@@ -454,7 +493,11 @@ class MomentDetector:
             c_start = max(0.0, cand['start'] - 20.0)
             c_end = cand['end'] + 25.0
             return ' '.join([
-                f"[{seg.get('start', 0):.1f}s] {str(seg.get('text', '')).strip()}"
+                (
+                    f"[{seg.get('start', 0):.1f}s"
+                    + (f"|{seg.get('speaker_id')}" if seg.get('speaker_id') and seg.get('speaker_id') != 'UNKNOWN' else "")
+                    + f"] {str(seg.get('text', '')).strip()}"
+                )
                 for seg in transcript
                 if seg.get('end', 0) >= c_start and seg.get('start', 0) <= c_end
             ])
@@ -479,7 +522,14 @@ class MomentDetector:
                     except (TypeError, ValueError):
                         continue
                     if 0 <= idx < len(batch) and idx not in parsed_by_idx:
-                        m = self._parse_ollama_response(batch[idx], item, config, video_duration, transcript)
+                        m = self._parse_ollama_response(
+                            batch[idx],
+                            item,
+                            config,
+                            video_duration,
+                            transcript,
+                            known_participants=known_participants,
+                        )
                         if m:
                             parsed_by_idx[idx] = m
             elif batch_res is None:
@@ -499,7 +549,14 @@ class MomentDetector:
                     if not result:
                         result = self._query_ollama(prompt)
                     if result:
-                        moment = self._parse_ollama_response(cand, result, config, video_duration, transcript)
+                        moment = self._parse_ollama_response(
+                            cand,
+                            result,
+                            config,
+                            video_duration,
+                            transcript,
+                            known_participants=known_participants,
+                        )
                         if moment:
                             moments.append(moment)
                             continue
@@ -510,7 +567,13 @@ class MomentDetector:
                     self._ollama_unavailable = True
                     logger.warning(f"Ollama analysis failed for candidate: {e}")
 
-            moment = self._create_fallback_moment(cand, config, video_duration, transcript)
+            moment = self._create_fallback_moment(
+                cand,
+                config,
+                video_duration,
+                transcript,
+                known_participants=known_participants,
+            )
             if moment:
                 moments.append(moment)
 
@@ -524,7 +587,8 @@ class MomentDetector:
         max_dur: float = 45.0,
         topic_focus: str = "",
     ) -> str:
-        target_dur = int(round(min_dur + (max_dur - min_dur) * 0.55))
+        short_dur = int(round(min(max_dur, min_dur + 3.0)))
+        mid_dur = int(round(min(max_dur, min_dur + (max_dur - min_dur) * 0.40)))
         focus_line = f"\nTopic priority (rate higher ONLY if relevant): {topic_focus}" if topic_focus else ""
         items_text = []
         for i, (cand, ctx) in enumerate(zip(batch, contexts)):
@@ -541,12 +605,12 @@ SCORING RUBRIC for entertainment_value (integer 1-10):
 - 8-10: Genuinely funny jokes, wild rage, loud screams, insane clutches, fails, or shocking twists.
 - 5-7: Moderately entertaining banter or decent gameplay moment.
 - 1-4: Boring walking around, menu reading, calm small talk, or routine narration (NEVER inflate boring segments!).
-Set clip_start/clip_end to cover setup and payoff ({int(min_dur)}-{int(max_dur)}s total, aim ~{target_dur}s using Ctx timestamps). Keep description under 7 words.{focus_line}
+Set clip_start/clip_end strictly to the real natural start and payoff end ({int(min_dur)}-{int(max_dur)}s total): keep quick jokes/reactions tight ({int(min_dur)}-{short_dur + 7}s), and only use {mid_dur}-{int(max_dur)}s when the setup genuinely needs it. Keep description under 7 words.{focus_line}
 
 {joined}
 
 Return JSON only with all {len(batch)} entries:
-{{"moments": [{{"index": 0, "best_category": "discussion", "description": "Calm menu talk", "clip_start": 10.0, "clip_end": {10.0 + target_dur:.1f}, "entertainment_value": 2}}, {{"index": 1, "best_category": "exciting", "description": "Loud hype reaction", "clip_start": 45.0, "clip_end": {45.0 + target_dur:.1f}, "entertainment_value": 9}}]}}"""
+{{"moments": [{{"index": 0, "best_category": "discussion", "description": "<3-6 word summary of calm segment>", "clip_start": 10.0, "clip_end": {10.0 + short_dur:.1f}, "entertainment_value": 2}}, {{"index": 1, "best_category": "exciting", "description": "<3-6 word summary of THIS exact reaction>", "clip_start": 45.0, "clip_end": {45.0 + mid_dur:.1f}, "entertainment_value": 9}}]}}"""
 
     def _build_prompt(
         self,
@@ -556,11 +620,11 @@ Return JSON only with all {len(batch)} entries:
         max_dur: float = 45.0,
         topic_focus: str = "",
     ) -> str:
-        target_dur = min_dur + (max_dur - min_dur) * 0.55
-        ex_end = max(candidate['end'], candidate['start'] + target_dur)
+        short_dur = min(max_dur, min_dur + 3.0)
+        ex_end = max(candidate['end'], candidate['start'] + short_dur)
         focus_line = f"\nUser topic priority (boost score if relevant): {topic_focus}" if topic_focus else ""
         return f"""Analyze this stream segment for viral clip potential. Rate 0-10.
-Target clip length: {int(min_dur)}-{int(max_dur)}s (aim ~{int(round(target_dur))}s). Expand clip_start/clip_end using context to capture setup and reaction.{focus_line}
+Allowed clip length: {int(min_dur)}-{int(max_dur)}s. Keep punchy jokes/reactions tight ({int(min_dur)}-{int(round(short_dur + 5))}s); only stretch longer when a story/setup needs extra context.{focus_line}
 
 CONTEXT (around moment):
 {context[:1000]}
@@ -633,8 +697,11 @@ Return JSON only:
 
         dur = end - start
         if dur < min_dur:
-            # Expand short reactions into full setup+payoff clips targeting midpoint of [min_dur, max_dur]
-            target_dur = min(max_dur, max(min_dur, min_dur + (max_dur - min_dur) * 0.5))
+            # Keep medium clips tight near min_dur; expand ultra-short bursts moderately
+            if dur >= 8.0:
+                target_dur = min(max_dur, min_dur + 2.5)
+            else:
+                target_dur = min(max_dur, max(min_dur + 4.0, min_dur + (max_dur - min_dur) * 0.35))
             if video_duration > 0:
                 target_dur = min(target_dur, video_duration)
             deficit = max(0.0, target_dur - dur)
@@ -667,6 +734,7 @@ Return JSON only:
         config=None,
         video_duration: float = 0.0,
         transcript: Optional[List[Dict]] = None,
+        known_participants: Optional[List[str]] = None,
     ) -> Optional[Moment]:
         try:
             entertainment = float(response.get('entertainment_value', 5) or 5)
@@ -691,6 +759,9 @@ Return JSON only:
             if clip_end <= clip_start:
                 return None
 
+            turns = self._extract_speaker_turns(transcript, clip_start, clip_end)
+            parts = list(dict.fromkeys([str(p).strip() for p in (known_participants or []) if str(p).strip()]))
+
             return Moment(
                 start_time=clip_start,
                 end_time=clip_end,
@@ -698,6 +769,8 @@ Return JSON only:
                 category=best_cat,
                 description=description or "Detected moment",
                 transcript_segment=candidate['text'][:600],
+                participants=parts,
+                speaker_turns=turns,
             )
         except Exception as e:
             logger.warning(f"Failed to parse Ollama response: {e}")
@@ -709,6 +782,7 @@ Return JSON only:
         config=None,
         video_duration: float = 0.0,
         transcript: Optional[List[Dict]] = None,
+        known_participants: Optional[List[str]] = None,
     ) -> Optional[Moment]:
         """Create moment from rule-based analysis only."""
         score = float(candidate['score'])
@@ -734,6 +808,9 @@ Return JSON only:
         if end_t <= start_t:
             return None
 
+        turns = self._extract_speaker_turns(transcript, start_t, end_t)
+        parts = list(dict.fromkeys([str(p).strip() for p in (known_participants or []) if str(p).strip()]))
+
         return Moment(
             start_time=start_t,
             end_time=end_t,
@@ -741,6 +818,8 @@ Return JSON only:
             category=category,
             description=f"Detected via: {', '.join(reasons[:3])}",
             transcript_segment=candidate['text'][:600],
+            participants=parts,
+            speaker_turns=turns,
         )
 
     def _rank_and_filter(
@@ -767,8 +846,15 @@ Return JSON only:
                 filtered.append(moment)
 
         target_count = int(getattr(config, 'target_count', 10) if config else 10)
-        # Drop low-scoring filler whenever genuine high-scoring viral moments exist
+        # Prioritize strong (>= 0.55) viral moments; if below target_count, top up with decent (>= 0.45) moments while rejecting <0.45 filler
         strong = [m for m in filtered if float(m.score) >= 0.55]
         if strong:
+            if len(strong) < target_count:
+                strong_ids = {id(m) for m in strong}
+                decent = [
+                    m for m in filtered
+                    if id(m) not in strong_ids and float(m.score) >= 0.45
+                ]
+                strong.extend(decent[:target_count - len(strong)])
             return strong[:target_count]
         return filtered[:target_count]

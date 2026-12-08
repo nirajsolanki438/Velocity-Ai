@@ -15,6 +15,7 @@ from backend.services.media_cache import (
     MediaCache,
     canonical_url_key,
     clean_streamer_handle,
+    extract_creators_from_metadata,
     extract_streamer_from_url,
 )
 
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 SUPPORTED_VIDEO_EXTS = {'.mp4', '.mkv', '.mov', '.webm', '.flv', '.avi'}
 SUPPORTED_AUDIO_EXTS = {'.m4a', '.mp3', '.aac', '.opus', '.ogg', '.wav', '.flac', '.weba'}
 AUDIO_FIRST_MIN_DURATION = 180.0
+FULL_VOD_BATCH_MIN_CLIPS = 10
+FULL_VOD_BATCH_MAX_DURATION = 5400.0
 _HD_VIDEO_FORMAT = 'bestvideo[height=1080]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best'
 
 
@@ -33,6 +36,61 @@ class VideoDownloader:
         self.ffmpeg_path = FFMPEG_PATH
         self.ffprobe_path = FFPROBE_PATH
         self.cache = cache or MediaCache()
+
+    def _save_online_metadata(self, url_key: str, url: str, info_dict: Optional[Dict[str, Any]]) -> None:
+        if not info_dict:
+            return
+        raw_uploader = (
+            info_dict.get('channel')
+            or info_dict.get('uploader')
+            or info_dict.get('creator')
+            or info_dict.get('uploader_id')
+        )
+        detected_streamer = clean_streamer_handle(raw_uploader) or extract_streamer_from_url(url)
+        video_title = str(info_dict.get('title') or '').strip() or None
+        video_desc = str(info_dict.get('description') or '').strip()[:1500] or None
+        thumb = str(info_dict.get('thumbnail') or '').strip() or None
+        channel_url = str(info_dict.get('channel_url') or info_dict.get('uploader_url') or '').strip() or None
+        meta_creators = extract_creators_from_metadata(
+            info_dict,
+            main_streamer=detected_streamer,
+        )
+        self.cache.update_meta(
+            url_key,
+            streamer_name=detected_streamer,
+            video_title=video_title,
+            video_description=video_desc,
+            video_thumbnail=thumb,
+            channel_url=channel_url,
+            video_cohosts=meta_creators or None,
+        )
+
+    def _ensure_cached_online_metadata(self, url_key: str, url: str) -> None:
+        """Backfill rich description/tags/co-hosts when an older cached stream lacked them."""
+        meta = self.cache.load_meta(url_key)
+        if meta.get("video_cohosts") and meta.get("video_description"):
+            return
+        probe_info: Optional[Dict[str, Any]] = None
+        try:
+            with yt_dlp.YoutubeDL({
+                'quiet': True,
+                'no_warnings': True,
+                'extract_flat': False,
+                'retries': 2,
+                'extractor_retries': 2,
+            }) as ydl_meta:
+                probe_info = ydl_meta.extract_info(url, download=False)
+        except Exception as exc:
+            logger.debug("Cached metadata backfill probe skipped (%s)", exc)
+        if isinstance(probe_info, dict) and probe_info:
+            self._save_online_metadata(url_key, url, probe_info)
+        elif meta.get("video_title") and not meta.get("video_cohosts"):
+            derived = extract_creators_from_metadata(
+                title=meta.get("video_title"),
+                main_streamer=meta.get("streamer_name"),
+            )
+            if derived:
+                self.cache.update_meta(url_key, video_cohosts=derived)
 
     def download(self, job: ClipJob, progress_callback=None, cancel_check=None, pause_check=None) -> str:
         """Download video from URL or validate local file. Returns local file path."""
@@ -110,6 +168,7 @@ class VideoDownloader:
 
         cached_src = self.cache.get_cached_video(url_key)
         if cached_src:
+            self._ensure_cached_online_metadata(url_key, url)
             ext = Path(cached_src).suffix.lower() or ".mp4"
             job_local = str(self.output_dir / f"{job.id}_cached{ext}")
             self.cache.link_or_copy(cached_src, job_local)
@@ -121,6 +180,7 @@ class VideoDownloader:
         for scan_suffix in ("_scan", "_audio"):
             cached_scan = self.cache.get_cached_video(f"{url_key}{scan_suffix}")
             if cached_scan:
+                self._ensure_cached_online_metadata(url_key, url)
                 ext = Path(cached_scan).suffix.lower() or ".m4a"
                 job_scan = str(self.output_dir / f"{job.id}_scan{ext}")
                 self.cache.link_or_copy(cached_scan, job_scan)
@@ -151,16 +211,7 @@ class VideoDownloader:
                 logger.debug("Stream pre-probe attempt %d failed (%s)", attempt + 1, exc)
 
         total_dur = float(probe_info.get('duration') or 0.0)
-        raw_uploader = (
-            probe_info.get('channel')
-            or probe_info.get('uploader')
-            or probe_info.get('creator')
-            or probe_info.get('uploader_id')
-        )
-        detected_streamer = clean_streamer_handle(raw_uploader) or extract_streamer_from_url(url)
-        video_title = str(probe_info.get('title') or '').strip() or None
-        if detected_streamer or video_title:
-            self.cache.update_meta(url_key, streamer_name=detected_streamer, video_title=video_title)
+        self._save_online_metadata(url_key, url, probe_info)
         formats = probe_info.get('formats') or []
         has_audio_only_fmt = any(
             f.get('vcodec') == 'none' and f.get('acodec') not in (None, 'none')
@@ -174,8 +225,16 @@ class VideoDownloader:
         eff_end = float(r_end) if (has_section and r_end is not None) else total_dur
         eff_dur = max(0.0, eff_end - eff_start) if eff_end > 0 else total_dur
 
-        # Treat known long streams (>3m) AND unknown-duration stream VODs as needing lightweight scan first
-        should_scan_light = (eff_dur == 0.0) or (eff_dur > AUDIO_FIRST_MIN_DURATION)
+        # Download full 1080p once when user asks for 10+ clips on a medium VOD (<=90 min) without review mode;
+        # otherwise keep Audio-First / Low-res scan for long or unknown-duration streams.
+        target_clips = int(getattr(job.input.clip_config, 'target_count', 10) or 10)
+        review_mode = bool(getattr(job.input.clip_config, 'review_before_render', False))
+        prefer_full_hd_once = (
+            target_clips >= FULL_VOD_BATCH_MIN_CLIPS
+            and 0.0 < eff_dur <= FULL_VOD_BATCH_MAX_DURATION
+            and not review_mode
+        )
+        should_scan_light = (not prefer_full_hd_once) and ((eff_dur == 0.0) or (eff_dur > AUDIO_FIRST_MIN_DURATION))
         if should_scan_light:
             if has_audio_only_fmt:
                 scan_mode = "audio"
@@ -184,6 +243,11 @@ class VideoDownloader:
                 # Muxed HLS sites (e.g. Kick / Twitch) lack audio-only tracks: use lowest resolution instead of 1080p
                 scan_mode = "lowres"
                 logger.info("Low-res Scan-First mode enabled for muxed stream (dur=%.1fs, skipping 1080p download)", eff_dur)
+        elif prefer_full_hd_once:
+            logger.info(
+                "Batch full-1080p mode enabled (target_count=%d, dur=%.1fs <= %.0fs) to avoid %d section downloads",
+                target_clips, eff_dur, FULL_VOD_BATCH_MAX_DURATION, target_clips,
+            )
 
         if progress_callback:
             if scan_mode == "audio":
@@ -197,7 +261,6 @@ class VideoDownloader:
             progress_callback(0.1, "downloading", msg)
 
         base_net_opts = {
-            'ffmpeg_location': os.path.dirname(self.ffmpeg_path),
             'quiet': False,
             'no_warnings': False,
             'extract_flat': False,
@@ -209,6 +272,9 @@ class VideoDownloader:
             'concurrent_fragment_downloads': 4,
             'progress_hooks': [self._make_progress_hook(job, progress_callback, cancel_check, pause_check)],
         }
+        ff_dir = os.path.dirname(self.ffmpeg_path)
+        if ff_dir:
+            base_net_opts['ffmpeg_location'] = ff_dir
 
         if scan_mode == "audio":
             ydl_opts = {
@@ -237,53 +303,45 @@ class VideoDownloader:
             ydl_opts['force_keyframes_at_cuts'] = True
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = ydl.prepare_filename(info)
-                raw_up = (
-                    (info or {}).get('channel')
-                    or (info or {}).get('uploader')
-                    or (info or {}).get('creator')
-                    or (info or {}).get('uploader_id')
-                )
-                det_name = clean_streamer_handle(raw_up) or extract_streamer_from_url(url)
-                det_title = str((info or {}).get('title') or '').strip() or None
-                if det_name or det_title:
-                    self.cache.update_meta(url_key, streamer_name=det_name, video_title=det_title)
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    filename = ydl.prepare_filename(info)
+            except yt_dlp.utils.DownloadError as first_err:
+                if cancel_check and cancel_check():
+                    raise
+                if not has_section:
+                    raise
+                logger.warning("Section scan download hit error (%s); retrying without download_ranges", first_err)
+                fallback_opts = {k: v for k, v in ydl_opts.items() if k not in ('download_ranges', 'force_keyframes_at_cuts')}
+                fallback_opts['extractor_args'] = {'youtube': {'player_client': ['android', 'tv', 'web']}}
+                with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    filename = ydl.prepare_filename(info)
+            self._save_online_metadata(url_key, url, info)
 
-                if progress_callback:
-                    progress_callback(0.9, "downloading", "Download complete")
+            if progress_callback:
+                progress_callback(0.9, "downloading", "Download complete")
 
-                if scan_mode in ("audio", "lowres"):
-                    resolved = filename if os.path.exists(filename) else None
-                    if not resolved:
-                        for f in self.output_dir.glob(f"{job.id}_scan.*"):
-                            if f.is_file() and f.suffix.lower() in (SUPPORTED_AUDIO_EXTS | SUPPORTED_VIDEO_EXTS):
-                                resolved = str(f)
-                                break
-                    if resolved:
-                        logger.info(f"Downloaded lightweight scan stream ({scan_mode}): {resolved}")
-                        self.cache.put_cached_video(f"{url_key}_scan", resolved)
-                        return resolved
-                else:
-                    merged_mp4 = os.path.splitext(filename)[0] + '.mp4'
-                    resolved = None
-                    if os.path.exists(merged_mp4):
-                        resolved = merged_mp4
-                    elif os.path.exists(filename):
-                        resolved = filename
-                    else:
-                        for f in self.output_dir.glob(f"{job.id}_*"):
-                            if f.is_file() and f.suffix.lower() in SUPPORTED_VIDEO_EXTS:
-                                resolved = str(f)
-                                break
+            if scan_mode in ("audio", "lowres"):
+                resolved = filename if os.path.exists(filename) else None
+                if not resolved:
+                    for f in self.output_dir.glob(f"{job.id}_scan.*"):
+                        if f.is_file() and f.suffix.lower() in (SUPPORTED_AUDIO_EXTS | SUPPORTED_VIDEO_EXTS):
+                            resolved = str(f)
+                            break
+                if resolved:
+                    logger.info(f"Downloaded lightweight scan stream ({scan_mode}): {resolved}")
+                    self.cache.put_cached_video(f"{url_key}_scan", resolved)
+                    return resolved
+            else:
+                resolved = self._resolve_segment_file(filename, f"{job.id}_*")
+                if resolved:
+                    logger.info(f"Downloaded: {resolved}")
+                    self.cache.put_cached_video(url_key, resolved)
+                    return resolved
 
-                    if resolved:
-                        logger.info(f"Downloaded: {resolved}")
-                        self.cache.put_cached_video(url_key, resolved)
-                        return resolved
-
-                raise FileNotFoundError("Downloaded file not found")
+            raise FileNotFoundError("Downloaded file not found")
 
         except yt_dlp.utils.DownloadCancelled:
             self._cleanup_partial_job_files(job.id)
@@ -301,6 +359,87 @@ class VideoDownloader:
             logger.error(f"Unexpected download error: {e}")
             raise
 
+    def _resolve_segment_file(self, filename: str, pattern: str) -> Optional[str]:
+        merged_mp4 = os.path.splitext(filename)[0] + '.mp4'
+        if os.path.exists(merged_mp4):
+            return merged_mp4
+        if os.path.exists(filename):
+            return filename
+        for f in self.output_dir.glob(pattern):
+            if f.is_file() and f.suffix.lower() in SUPPORTED_VIDEO_EXTS:
+                return str(f)
+        return None
+
+    def _trim_local_section(self, full_video: str, out_mp4: str, start: float, end: float) -> bool:
+        dur = max(0.5, float(end) - float(start))
+        cmd = [
+            self.ffmpeg_path, '-y', '-nostdin',
+            '-ss', f"{max(0.0, float(start)):.3f}",
+            '-i', full_video,
+            '-t', f"{dur:.3f}",
+            '-c', 'copy',
+            '-avoid_negative_ts', 'make_zero',
+            out_mp4,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        return res.returncode == 0 and os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 0
+
+    def download_full_vod_for_batch(
+        self,
+        url: str,
+        job_id: str,
+        cancel_check=None,
+        pause_check=None,
+    ) -> str:
+        """Download full 1080p stream once (with MediaCache) so large multi-clip batches slice locally."""
+        while pause_check and pause_check():
+            if cancel_check and cancel_check():
+                raise RuntimeError("Job cancelled by user")
+            time.sleep(0.25)
+        if cancel_check and cancel_check():
+            raise RuntimeError("Job cancelled by user")
+
+        url_key = canonical_url_key(url)
+        cached_full = self.cache.get_cached_video(url_key)
+        if cached_full and os.path.isfile(cached_full):
+            logger.info("Reused cached full 1080p VOD for batch slice (%s): %s", url_key, cached_full)
+            return cached_full
+
+        full_tpl = str(self.output_dir / f"{job_id}_fullhd.%(ext)s")
+        full_opts: Dict[str, Any] = {
+            'format': _HD_VIDEO_FORMAT,
+            'outtmpl': full_tpl,
+            'merge_output_format': 'mp4',
+            'quiet': True,
+            'no_warnings': True,
+            'extract_flat': False,
+            'retries': 5,
+            'fragment_retries': 5,
+            'extractor_retries': 3,
+            'concurrent_fragment_downloads': 4,
+            'progress_hooks': [self._make_progress_hook(None, None, cancel_check, pause_check)],
+        }
+        ff_dir = os.path.dirname(self.ffmpeg_path)
+        if ff_dir:
+            full_opts['ffmpeg_location'] = ff_dir
+
+        try:
+            with yt_dlp.YoutubeDL(full_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                filename = ydl.prepare_filename(info)
+        except yt_dlp.utils.DownloadCancelled:
+            raise RuntimeError("Job cancelled by user")
+        except Exception as exc:
+            if cancel_check and cancel_check():
+                raise RuntimeError("Job cancelled by user")
+            raise RuntimeError(f"Failed to download full 1080p VOD: {exc}") from exc
+
+        resolved = self._resolve_segment_file(filename, f"{job_id}_fullhd.*")
+        if resolved:
+            self.cache.put_cached_video(url_key, resolved)
+            return resolved
+        raise FileNotFoundError("Downloaded full 1080p VOD not found")
+
     def download_clip_section(
         self,
         url: str,
@@ -311,19 +450,27 @@ class VideoDownloader:
         cancel_check=None,
         pause_check=None,
     ) -> str:
-        """Fetch only the [start, end] 1080p clip segment from a VOD URL instead of downloading the whole stream."""
+        """Fetch only the [start, end] 1080p clip segment, falling back to full 1080p cache + local slice on 403."""
         while pause_check and pause_check():
             if cancel_check and cancel_check():
                 raise RuntimeError("Job cancelled by user")
             time.sleep(0.25)
         if cancel_check and cancel_check():
             raise RuntimeError("Job cancelled by user")
+
         out_tpl = str(self.output_dir / f"{job_id}_seg{clip_idx + 1}.%(ext)s")
-        ydl_opts = {
+        seg_mp4 = str(self.output_dir / f"{job_id}_seg{clip_idx + 1}.mp4")
+
+        url_key = canonical_url_key(url)
+        cached_full = self.cache.get_cached_video(url_key)
+        if cached_full and os.path.isfile(cached_full):
+            if self._trim_local_section(cached_full, seg_mp4, start, end):
+                return seg_mp4
+
+        base_opts: Dict[str, Any] = {
             'format': _HD_VIDEO_FORMAT,
             'outtmpl': out_tpl,
             'merge_output_format': 'mp4',
-            'ffmpeg_location': os.path.dirname(self.ffmpeg_path),
             'quiet': True,
             'no_warnings': True,
             'extract_flat': False,
@@ -331,23 +478,54 @@ class VideoDownloader:
             'fragment_retries': 5,
             'extractor_retries': 3,
             'concurrent_fragment_downloads': 4,
-            'download_ranges': yt_dlp.utils.download_range_func(None, [(float(start), float(end))]),
-            'force_keyframes_at_cuts': True,
             'progress_hooks': [self._make_progress_hook(None, None, cancel_check, pause_check)],
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
+        ff_dir = os.path.dirname(self.ffmpeg_path)
+        if ff_dir:
+            base_opts['ffmpeg_location'] = ff_dir
 
-        merged_mp4 = os.path.splitext(filename)[0] + '.mp4'
-        if os.path.exists(merged_mp4):
-            return merged_mp4
-        if os.path.exists(filename):
-            return filename
-        for f in self.output_dir.glob(f"{job_id}_seg{clip_idx + 1}.*"):
-            if f.is_file() and f.suffix.lower() in SUPPORTED_VIDEO_EXTS:
-                return str(f)
-        raise FileNotFoundError(f"Failed to download 1080p clip section {clip_idx + 1} ({start:.1f}-{end:.1f}s)")
+        attempts = [
+            {
+                **base_opts,
+                'download_ranges': yt_dlp.utils.download_range_func(None, [(float(start), float(end))]),
+                'force_keyframes_at_cuts': True,
+            },
+            {
+                **base_opts,
+                'extractor_args': {'youtube': {'player_client': ['android', 'tv', 'web']}},
+                'download_ranges': yt_dlp.utils.download_range_func(None, [(float(start), float(end))]),
+                'force_keyframes_at_cuts': True,
+            },
+        ]
+
+        last_err: Optional[Exception] = None
+        for idx_try, opts in enumerate(attempts):
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    filename = ydl.prepare_filename(info)
+                resolved = self._resolve_segment_file(filename, f"{job_id}_seg{clip_idx + 1}.*")
+                if resolved:
+                    return resolved
+            except yt_dlp.utils.DownloadCancelled:
+                raise RuntimeError("Job cancelled by user")
+            except yt_dlp.utils.DownloadError as exc:
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Job cancelled by user")
+                last_err = exc
+                logger.warning("Clip section download attempt %d failed (%s)", idx_try + 1, exc)
+
+        logger.info("Falling back to full 1080p native yt-dlp download + local slice for %s", url_key)
+        try:
+            full_resolved = self.download_full_vod_for_batch(
+                url, job_id, cancel_check=cancel_check, pause_check=pause_check
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Failed to download 1080p clip section {clip_idx + 1}: {last_err or exc}") from exc
+
+        if self._trim_local_section(full_resolved, seg_mp4, start, end):
+            return seg_mp4
+        return full_resolved
 
     def _make_progress_hook(self, job: Optional[ClipJob], progress_callback, cancel_check=None, pause_check=None):
         def hook(d):

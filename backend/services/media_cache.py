@@ -123,6 +123,309 @@ def extract_streamer_from_filename(file_path: Optional[str]) -> Optional[str]:
     return None
 
 
+_KNOWN_CREATORS: Dict[str, str] = {
+    "n3on": "N3on",
+    "neon": "N3on",
+    "n30n": "N3on",
+    "nevaeh": "Nevaeh",
+    "naevah": "Nevaeh",
+    "neveah": "Nevaeh",
+    "navaeh": "Nevaeh",
+    "naveah": "Nevaeh",
+    "nevah": "Nevaeh",
+    "adinross": "Adin Ross",
+    "adin": "Adin Ross",
+    "lospollos": "LosPollos",
+    "lospollostv": "LosPollos",
+    "cuffem": "Cuffem",
+    "lacy": "Lacy",
+    "clix": "Clix",
+    "stableronaldo": "Stable Ronaldo",
+    "stabber": "Stabber",
+    "jasontheween": "JasonTheWeen",
+    "plaqueboymax": "Plaqueboymax",
+    "kaicenat": "Kai Cenat",
+    "kai": "Kai Cenat",
+    "ishowspeed": "IShowSpeed",
+    "caseoh": "CaseOh",
+    "sketch": "Sketch",
+    "dukedennis": "Duke Dennis",
+    "fanum": "Fanum",
+    "agent00": "Agent00",
+    "xqc": "xQc",
+}
+
+DEFAULT_WHISPER_CREATOR_HOTWORDS = (
+    "N3on, Nevaeh, Adin Ross, LosPollos, Cuffem, Lacy, Clix, "
+    "Stable Ronaldo, JasonTheWeen, Plaqueboymax, Kai Cenat, IShowSpeed, CaseOh, Sketch, xQc"
+)
+
+
+def canonicalize_creator_name(raw: Optional[str]) -> Optional[str]:
+    """Normalize common creator spellings/homophones (e.g. navaeh -> Nevaeh, neon -> N3on)."""
+    if not raw:
+        return None
+    cleaned = clean_streamer_handle(raw)
+    if not cleaned:
+        return None
+    compact = re.sub(r"[^a-z0-9]", "", cleaned.lower())
+    if compact in _KNOWN_CREATORS:
+        return _KNOWN_CREATORS[compact]
+    return cleaned
+
+
+def apply_creator_spelling_fixes(text: str, active_creators: Optional[List[str]] = None) -> str:
+    """Fix common Whisper homophone misspellings in subtitles only for active/known creators."""
+    if not text:
+        return text
+    out = text
+    active_low = {re.sub(r"[^a-z0-9]", "", c.lower()) for c in (active_creators or [])}
+    # Nevaeh variants are almost always the creator name in English transcripts
+    out = re.sub(r"\b(?:navaeh|naveah|naevah|neveah|nevah)\b", "Nevaeh", out, flags=re.IGNORECASE)
+    # Only rewrite 'neon' -> 'N3on' when N3on is confirmed in the stream/hints
+    if "n3on" in active_low or "neon" in active_low:
+        out = re.sub(r"\bneon\b", "N3on", out, flags=re.IGNORECASE)
+    return out
+
+
+def fix_transcript_creator_spelling(
+    segments: List[Dict[str, Any]],
+    active_creators: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Apply creator spelling fixes across Whisper transcript segments and word tokens in-place."""
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        if isinstance(seg.get("text"), str):
+            seg["text"] = apply_creator_spelling_fixes(seg["text"], active_creators=active_creators)
+        for word_obj in seg.get("words") or []:
+            if isinstance(word_obj, dict) and isinstance(word_obj.get("word"), str):
+                word_obj["word"] = apply_creator_spelling_fixes(word_obj["word"], active_creators=active_creators)
+    return segments
+
+
+def extract_creators_from_metadata(
+    title: Optional[str | Dict[str, Any]] = None,
+    description: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    chapters: Optional[List[Dict[str, Any]]] = None,
+    main_streamer: Optional[str] = None,
+) -> List[str]:
+    """Extract verified co-creators from rich YouTube/Kick/Twitch metadata (description, tags, @mentions, links)."""
+    if isinstance(title, dict):
+        meta_obj = title
+        title = str(meta_obj.get("title") or "").strip() or None
+        if description is None:
+            description = str(meta_obj.get("description") or "").strip() or None
+        if tags is None and isinstance(meta_obj.get("tags"), list):
+            tags = meta_obj.get("tags")
+        if chapters is None and isinstance(meta_obj.get("chapters"), list):
+            chapters = meta_obj.get("chapters")
+    found: List[str] = []
+    seen: set[str] = set()
+    main_low = re.sub(r"[^a-z0-9]", "", (main_streamer or "").lower())
+
+    def _add(raw_name: Optional[str]):
+        canon = canonicalize_creator_name(raw_name)
+        if not canon:
+            return
+        low = re.sub(r"[^a-z0-9]", "", canon.lower())
+        if not low or low in seen or low == main_low or low in _COHOST_STOPWORDS or low in _NON_STREAMER_WORDS:
+            return
+        seen.add(low)
+        found.append(canon)
+
+    if title:
+        for n in extract_cohosts_from_text(title, main_streamer=main_streamer):
+            _add(n)
+        title_low = re.sub(r"[^a-z0-9\s]", " ", title.lower())
+        for alias, canon in _KNOWN_CREATORS.items():
+            if len(alias) >= 4 and re.search(rf"\b{re.escape(alias)}\b", title_low):
+                _add(canon)
+        for hm in re.finditer(r"#([A-Za-z0-9_]{3,24})\b", title):
+            htag = hm.group(1)
+            comp = re.sub(r"[^a-z0-9]", "", htag.lower())
+            if comp in _KNOWN_CREATORS:
+                _add(_KNOWN_CREATORS[comp])
+
+    if description:
+        for m in re.finditer(r"@([A-Za-z0-9_]{3,24})\b", description):
+            _add(m.group(1))
+        for m in re.finditer(
+            r"(?:youtube\.com/@|kick\.com/|twitch\.tv/|instagram\.com/|tiktok\.com/@)([A-Za-z0-9_.]{3,24})\b",
+            description,
+            flags=re.IGNORECASE,
+        ):
+            _add(m.group(1))
+        for n in extract_cohosts_from_text(description[:2500], main_streamer=main_streamer):
+            _add(n)
+        desc_low = re.sub(r"[^a-z0-9\s]", " ", description[:3000].lower())
+        for alias, canon in _KNOWN_CREATORS.items():
+            if len(alias) >= 4 and re.search(rf"\b{re.escape(alias)}\b", desc_low):
+                _add(canon)
+
+    for tag in (tags or []):
+        clean_t = str(tag or "").strip()
+        if not clean_t:
+            continue
+        comp = re.sub(r"[^a-z0-9]", "", clean_t.lower())
+        if comp in _KNOWN_CREATORS:
+            _add(_KNOWN_CREATORS[comp])
+
+    for ch in (chapters or []):
+        ch_title = str((ch or {}).get("title") or "").strip()
+        if ch_title:
+            for n in extract_cohosts_from_text(ch_title, main_streamer=main_streamer):
+                _add(n)
+
+    return found
+
+
+_COHOST_STOPWORDS = frozenset({
+    "the", "and", "with", "feat", "featuring", "for", "from", "first", "time", "playing",
+    "play", "plays", "live", "irl", "reacts", "reacting", "watch", "watching", "best",
+    "funny", "crazy", "insane", "moments", "highlights", "part", "episode", "full",
+    "stream", "vod", "clip", "clips", "shorts", "new", "day", "night", "house", "server",
+    "roleplay", "rank", "ranked", "duo", "trio", "squad", "challenge", "collab",
+})
+
+
+def _ocr_norm_token(text: str) -> str:
+    """Normalize OCR homoglyphs (0/O, 1/l/I) for fuzzy token comparison."""
+    return re.sub(r"[^a-z0-9]", "", text.lower()).replace("0", "o").replace("1", "l")
+
+
+def extract_cohosts_from_text(text: Optional[str], main_streamer: Optional[str] = None) -> List[str]:
+    """Extract verified co-streamer/collab names joined by &, x, +, ft., with, vs, etc."""
+    if not text:
+        return []
+    raw = re.sub(r"\s*[\(\[](?:720p|1080p|1440p|2160p|4k|h264|x264|60fps)[^\)\]]*[\)\]]", "", str(text), flags=re.IGNORECASE)
+    main_low = (main_streamer or "").strip().lower()
+    found: List[str] = []
+    seen: set[str] = set()
+    hits: List[tuple[int, str]] = []
+
+    def _add(cand: str):
+        cleaned = clean_streamer_handle(cand)
+        if not cleaned:
+            return
+        low = cleaned.lower()
+        if low in seen or low == main_low or low in _COHOST_STOPWORDS or low in _NON_STREAMER_WORDS:
+            return
+        # Reject single plain lowercase words unless explicitly @tagged; preserve handles like Clix, N3on, LosPollos
+        if cand.islower() and not any(ch.isdigit() for ch in cand):
+            return
+        seen.add(low)
+        found.append(cleaned)
+
+    # Pattern A: explicit @mentions (e.g., "@Clix", "@N3on")
+    for m in re.finditer(r"@([A-Za-z0-9_]{3,24})\b", raw):
+        hits.append((m.start(), m.group(1)))
+
+    # Pattern C: collab lists after ft./feat./featuring/with/vs ("with Lacy, Stabber and Ron", "ft. Clix")
+    for m in re.finditer(
+        r"\b(?:ft|feat|featuring|with|vs)\.?\s+([A-Za-z0-9_@]+(?:\s*(?:,|&|\+|x|\band\b)\s*[A-Za-z0-9_@]+)*)",
+        raw,
+        flags=re.IGNORECASE,
+    ):
+        chunk = m.group(1)
+        offset = m.start(1)
+        pos = 0
+        for part in re.split(r"(\s*(?:,|&|\+|\band\b)\s*)", chunk, flags=re.IGNORECASE):
+            tok = part.strip().lstrip("@")
+            if (
+                tok
+                and not re.fullmatch(r"(?:,|&|\+|and)", tok, flags=re.IGNORECASE)
+                and (tok[0].isupper() or any(ch.isdigit() for ch in tok))
+                and tok.lower() not in _COHOST_STOPWORDS
+            ):
+                hits.append((offset + pos, tok))
+            pos += len(part)
+
+    # Pattern B: paired names joined by &, x, +, or And ("LosPollos & N3on", "Nevaeh And Neon")
+    for m in re.finditer(
+        r"\b([A-Z][A-Za-z0-9_]{2,20})\s*(?:&|\+|\bx\b|\b[Aa]nd\b)\s*([A-Z][A-Za-z0-9_]{2,20})\b",
+        raw,
+    ):
+        g1, g2 = m.group(1), m.group(2)
+        if g1.lower() not in _COHOST_STOPWORDS and g2.lower() not in _COHOST_STOPWORDS:
+            hits.append((m.start(1), canonicalize_creator_name(g1) or g1))
+            hits.append((m.start(2), canonicalize_creator_name(g2) or g2))
+
+    # Pattern B2: explicit #Hashtag creator mentions matching known creators (e.g., #Nevaeh #Neon)
+    for m in re.finditer(r"#([A-Za-z0-9_]{3,24})\b", raw):
+        comp = re.sub(r"[^a-z0-9]", "", m.group(1).lower())
+        if comp in _KNOWN_CREATORS:
+            hits.append((m.start(), _KNOWN_CREATORS[comp]))
+
+    # Pattern D: lowercase/hyphenated filename collabs ("2026-11-30-n3on-x-nevaeh", "lacy-with-clix")
+    for m in re.finditer(
+        r"(?<![A-Za-z0-9])([A-Za-z0-9]{3,20})(?:[-_\s]+)(?:&|\+|x|and|with|ft\.?|feat\.?|vs\.?)(?:[-_\s]+)([A-Za-z0-9]{3,20})(?![A-Za-z0-9])",
+        raw,
+        flags=re.IGNORECASE,
+    ):
+        g1, g2 = m.group(1), m.group(2)
+        for pos_g, tok in ((m.start(1), g1), (m.start(2), g2)):
+            low_t = tok.lower()
+            comp = re.sub(r"[^a-z0-9]", "", low_t)
+            if low_t in _COHOST_STOPWORDS or low_t in _NON_STREAMER_WORDS:
+                continue
+            if comp in _KNOWN_CREATORS:
+                hits.append((pos_g, _KNOWN_CREATORS[comp]))
+            elif tok[0].isupper() and not tok.isupper():
+                hits.append((pos_g, tok))
+
+    # Known-creator slug tokens in hyphen/underscore filenames (when 4+ chars, e.g. -nevaeh-)
+    for m in re.finditer(r"(?<![A-Za-z0-9])([A-Za-z0-9]{4,20})(?![A-Za-z0-9])", raw):
+        comp = re.sub(r"[^a-z0-9]", "", m.group(1).lower())
+        if comp in _KNOWN_CREATORS:
+            hits.append((m.start(1), _KNOWN_CREATORS[comp]))
+
+    hits.sort(key=lambda item: item[0])
+    for _, cand in hits:
+        _add(cand)
+    return found
+
+
+def extract_ocr_confirmed_names(
+    ocr_text: Optional[str],
+    transcript_names: Optional[List[str]] = None,
+    main_streamer: Optional[str] = None,
+) -> List[str]:
+    """Identify other people verified on-screen via Discord/@handles/URLs or matching transcript names."""
+    if not ocr_text:
+        return []
+    main_low = (main_streamer or "").strip().lower()
+    found: List[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: Optional[str]):
+        cleaned = clean_streamer_handle(cand)
+        if not cleaned:
+            return
+        low = cleaned.lower()
+        if low in seen or low == main_low or low in _COHOST_STOPWORDS or low in _NON_STREAMER_WORDS:
+            return
+        seen.add(low)
+        found.append(cleaned)
+
+    # 1. Explicit @handles or channel URLs visible on stream overlays / Discord / chat
+    for m in re.finditer(r"@([A-Za-z0-9_]{3,24})\b", ocr_text):
+        _add(m.group(1))
+    for m in re.finditer(r"(?:kick\.com|twitch\.tv)/([A-Za-z0-9_]{3,24})\b", ocr_text, flags=re.IGNORECASE):
+        _add(m.group(1))
+
+    # 2. Cross-verify any person name heard in speech against tokens visible on screen (handles N3on <-> N30n)
+    ocr_tokens = [_ocr_norm_token(tok) for tok in re.findall(r"[A-Za-z0-9_]{3,24}", ocr_text)]
+    ocr_token_set = {t for t in ocr_tokens if len(t) >= 3}
+    for sp_name in (transcript_names or []):
+        norm_sp = _ocr_norm_token(sp_name)
+        if len(norm_sp) >= 3 and norm_sp in ocr_token_set:
+            _add(sp_name)
+
+    return found
+
+
 def file_cache_key(file_path: str) -> Optional[str]:
     """Build a content-sensitive cache key from resolved path, byte size, and mtime_ns."""
     try:

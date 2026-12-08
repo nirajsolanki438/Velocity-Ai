@@ -570,7 +570,10 @@ async def create_job(
     render_quality: Literal["fast", "high"] = Form("fast"),
     color_pop: bool = Form(False),
     ollama_model: str = Form("gemma2:9b"),
+    enable_visual_hooks: bool = Form(False),
+    visual_hook_model: str = Form("gemma3:4b"),
     topic_focus: Optional[str] = Form(None),
+    creator_hints: Optional[str] = Form(None),
     clip_range_start: Optional[float] = Form(None),
     clip_range_end: Optional[float] = Form(None),
     enable_custom_gameplay: bool = Form(False),
@@ -671,6 +674,19 @@ async def create_job(
         if source_type in (VideoSourceType.KICK, VideoSourceType.LOCAL) else None
     )
 
+    env_visual_hooks = os.environ.get("VELOCITY_ENABLE_VISUAL_HOOKS", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    resolved_visual_hooks = (
+        bool(enable_visual_hooks)
+        if isinstance(enable_visual_hooks, bool)
+        else False
+    ) or env_visual_hooks
+    resolved_visual_model = (
+        (visual_hook_model if isinstance(visual_hook_model, str) else "gemma3:4b").strip()
+        or "gemma3:4b"
+    )
+
     clip_config = ClipConfig(
         min_duration=min_duration,
         max_duration=max_duration,
@@ -709,7 +725,10 @@ async def create_job(
         render_quality=render_quality,
         color_pop=color_pop,
         ollama_model=(ollama_model or "qwen2.5:7b").strip() or "qwen2.5:7b",
+        enable_visual_hooks=resolved_visual_hooks,
+        visual_hook_model=resolved_visual_model,
         topic_focus=topic_focus.strip() if topic_focus and topic_focus.strip() else None,
+        creator_hints=creator_hints.strip() if creator_hints and creator_hints.strip() else None,
         clip_range_start=clip_range_start,
         clip_range_end=clip_range_end,
         enable_custom_gameplay=enable_custom_gameplay,

@@ -1,0 +1,282 @@
+{
+  "metrics": {
+    "idle_vram_mib": 32,
+    "final_idle_vram_mib": 32,
+    "insightface_total_s": 19.816,
+    "gemma_times_s": [
+      9.601,
+      3.915,
+      4.221,
+      4.047,
+      3.737,
+      4.383,
+      4.024,
+      4.673
+    ],
+    "gemma_load_s": 5.446,
+    "gemma_steady_avg_s": 4.14,
+    "gemma_peak_vram_mib": 3808,
+    "gemma_unload_s": 0.03,
+    "qwen_compose_s": 24.81,
+    "qwen_retry_s": 5.76,
+    "qwen_peak_vram_mib": 4140,
+    "final_unload_s": 0.027,
+    "validator_telemetry": {
+      "pass1_valid": 7,
+      "retries_triggered": 1,
+      "retry_succeeded": 1,
+      "deterministic_fallback_used": 0,
+      "final_valid_approved": 8
+    }
+  },
+  "comparisons": [
+    {
+      "clip": 1,
+      "window": "201.1s-229.6s (28.5s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "inside a car",
+        "people_count": "1",
+        "visible_event": "A person is sitting in a car wearing a black hoodie with a logo. The background is blurred and appears to be outdoors.",
+        "left_or_solo_person": "The person is wearing glasses, has light blonde hair, and is smiling slightly.",
+        "right_or_other_people": "There are no other people visible.",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "unknown",
+        "visual_interaction_type": "solo",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on's quality check 😂",
+      "v2_validator": "ok",
+      "v3_pass1_hook": "N3on smiles in the car 😂",
+      "v3_pass1_validation": "ok",
+      "v3_retry_hook": null,
+      "v3_retry_validation": null,
+      "v3_resolution_path": "pass1_approved",
+      "v3_final_approved_hook": "N3on smiles in the car 😂",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "unknown"
+      }
+    },
+    {
+      "clip": 2,
+      "window": "251.1s-279.6s (28.5s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "inside a dark car",
+        "people_count": "1",
+        "visible_event": "A person is sitting in a car, wearing a hoodie with a pattern. The person is wearing glasses and has blonde hair.",
+        "left_or_solo_person": "The person is looking directly at the camera with a serious expression.",
+        "right_or_other_people": "The right side of the frame is dark and shows the car seat and a blurred background.",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "center",
+        "visual_interaction_type": "solo",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on's scream heard inside 🥀",
+      "v2_validator": "ok",
+      "v3_pass1_hook": "N3on looks serious in the car.",
+      "v3_pass1_validation": "ok",
+      "v3_retry_hook": null,
+      "v3_retry_validation": null,
+      "v3_resolution_path": "pass1_approved",
+      "v3_final_approved_hook": "N3on looks serious in the car.",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "unknown"
+      }
+    },
+    {
+      "clip": 3,
+      "window": "366.1s-394.6s (28.5s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "inside a dark car",
+        "people_count": "1",
+        "visible_event": "A person is sitting in a car, wearing a black hoodie with a graphic print. They are holding a phone in their right hand. The car seats are dark gray.",
+        "left_or_solo_person": "The person is wearing glasses and has gray hair. They are looking slightly to the right.",
+        "right_or_other_people": "The right side of the image is dark and shows the car interior. There are no other people visible.",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "right",
+        "visual_interaction_type": "solo",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on's phone show 🥀",
+      "v2_validator": "ok",
+      "v3_pass1_hook": "N3on screams in the car 😭",
+      "v3_pass1_validation": "ok",
+      "v3_retry_hook": null,
+      "v3_retry_validation": null,
+      "v3_resolution_path": "pass1_approved",
+      "v3_final_approved_hook": "N3on screams in the car 😭",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "unknown"
+      }
+    },
+    {
+      "clip": 4,
+      "window": "852.78s-876.95s (24.2s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "a room with a white wall and a white window",
+        "people_count": "2",
+        "visible_event": "two people are standing and looking at a green object, one is holding it out to the other",
+        "left_or_solo_person": "person on left is wearing a black hoodie and looking at the green object",
+        "right_or_other_people": "person on right is wearing a colorful hoodie and looking at the green object",
+        "visual_actor_position": "right",
+        "visual_reactor_position": "left",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on's reaction to something 💀",
+      "v2_validator": "ok",
+      "v3_pass1_hook": "N3on smells good, N3on.",
+      "v3_pass1_validation": "duplicate_self_identity:N3on",
+      "v3_retry_hook": "Two people smell good, 🔥",
+      "v3_retry_validation": "ok",
+      "v3_resolution_path": "retry_approved",
+      "v3_final_approved_hook": "Two people smell good, 🔥",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "N3on"
+      }
+    },
+    {
+      "clip": 5,
+      "window": "136.1s-164.6s (28.5s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "inside a dark vehicle",
+        "people_count": "1",
+        "visible_event": "a person is holding a smartphone and looking at the screen",
+        "left_or_solo_person": "person wearing glasses, with blonde hair, is holding a smartphone and looking at the screen",
+        "right_or_other_people": "the background shows a blurred outdoor scene",
+        "visual_actor_position": "center",
+        "visual_reactor_position": "unknown",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on's sudden scream caught everyone off guard 😭",
+      "v2_validator": "unverified_directional_claim",
+      "v3_pass1_hook": "N3on's sudden scream.",
+      "v3_pass1_validation": "ok",
+      "v3_retry_hook": null,
+      "v3_retry_validation": null,
+      "v3_resolution_path": "pass1_approved",
+      "v3_final_approved_hook": "N3on's sudden scream.",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "someone"
+      }
+    },
+    {
+      "clip": 6,
+      "window": "1786.75s-1817.5s (30.8s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "inside a dark vehicle",
+        "people_count": "2",
+        "visible_event": "two people are sitting in a vehicle, smiling and looking at the camera.",
+        "left_or_solo_person": "person on left is wearing a black and white hoodie with a chrome logo and glasses, smiling at the camera.",
+        "right_or_other_people": "person on right is wearing a black and white hoodie with a chrome logo, looking at the camera with a neutral expression.",
+        "visual_actor_position": "left",
+        "visual_reactor_position": "right",
+        "visual_interaction_type": "both_reacted",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on and Nevaeh both reacted to something funny 🥀",
+      "v2_validator": "ok",
+      "v3_pass1_hook": "N3on's Christmas surprise 😂",
+      "v3_pass1_validation": "ok",
+      "v3_retry_hook": null,
+      "v3_retry_validation": null,
+      "v3_resolution_path": "pass1_approved",
+      "v3_final_approved_hook": "N3on's Christmas surprise 😂",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "N3on"
+      }
+    },
+    {
+      "clip": 7,
+      "window": "1090.8s-1110.46s (19.7s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "room with balloons and a kitchen counter",
+        "people_count": "2",
+        "visible_event": "two people are standing and holding shopping bags, one person is presenting a gift to the other",
+        "left_or_solo_person": "person on the left is holding a shopping bag and presenting it to the other person",
+        "right_or_other_people": "person on the right is holding a shopping bag and reacting to the gift",
+        "visual_actor_position": "left",
+        "visual_reactor_position": "right",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on surprised Nevaeh with a gift 💀",
+      "v2_validator": "ok",
+      "v3_pass1_hook": "N3on's gift exchange ❤️",
+      "v3_pass1_validation": "ok",
+      "v3_retry_hook": null,
+      "v3_retry_validation": null,
+      "v3_resolution_path": "pass1_approved",
+      "v3_final_approved_hook": "N3on's gift exchange ❤️",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "N3on"
+      }
+    },
+    {
+      "clip": 8,
+      "window": "3409.31s-3428.88s (19.6s)",
+      "confirmed_identities": [
+        "N3on"
+      ],
+      "blind_gemma_event": {
+        "scene_setting": "outdoor wooden structure with lights, dark background",
+        "people_count": "3",
+        "visible_event": "three people are gathered around a table, one person is lying down with their head on the table, another is presenting something to the person lying down, and the third person is standing and looking at the presentation",
+        "left_or_solo_person": "person on left wearing a white shirt and blue shirt, lying down with head on table",
+        "right_or_other_people": "person on right wearing a black hoodie with a graphic, standing and looking at presentation, person in the background wearing a white shirt and looking at presentation",
+        "visual_actor_position": "right",
+        "visual_reactor_position": "left",
+        "visual_interaction_type": "presenting_or_doing_to",
+        "visual_confidence": "high"
+      },
+      "v2_hook": "N3on shared a joke with the girls 🔥",
+      "v2_validator": "ok",
+      "v3_pass1_hook": "N3on's prank announcement 😂",
+      "v3_pass1_validation": "ok",
+      "v3_retry_hook": null,
+      "v3_retry_validation": null,
+      "v3_resolution_path": "pass1_approved",
+      "v3_final_approved_hook": "N3on's prank announcement 😂",
+      "v3_final_validation": "ok",
+      "v3_roles": {
+        "actor": "N3on",
+        "reactor": "N3on"
+      }
+    }
+  ]
+}

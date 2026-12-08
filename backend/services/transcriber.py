@@ -19,6 +19,10 @@ if sys.platform == 'win32':
 
 from faster_whisper import BatchedInferencePipeline, WhisperModel
 from backend.paths import FFMPEG_PATH, FFPROBE_PATH, WHISPER_DIR
+from backend.services.media_cache import (
+    DEFAULT_WHISPER_CREATOR_HOTWORDS,
+    fix_transcript_creator_spelling,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +184,139 @@ class Transcriber:
         norm = float(np.linalg.norm(proto))
         return proto / norm if norm > 1e-8 else None
 
+    @staticmethod
+    def _segment_pitch_hz(mid: Optional[np.ndarray], sr: int, start: float, end: float) -> float:
+        """Estimate median fundamental vocal pitch (F0 in Hz) using CPU autocorrelation."""
+        if mid is None or sr < 4000:
+            return 0.0
+        s_idx = max(0, int(float(start) * sr))
+        e_idx = min(len(mid), int(float(end) * sr))
+        seg = mid[s_idx:e_idx]
+        win = max(256, int(0.05 * sr))
+        hop = max(128, int(0.025 * sr))
+        if len(seg) < win:
+            return 0.0
+        min_lag = max(4, int(sr / 330.0))
+        max_lag = min(win - 2, int(sr / 70.0))
+        if max_lag <= min_lag:
+            return 0.0
+        pitches: List[float] = []
+        for pos in range(0, len(seg) - win + 1, hop):
+            frame = seg[pos:pos + win]
+            energy = float(np.dot(frame, frame))
+            if energy < 1e-4 or float(np.sqrt(energy / win)) < 0.015:
+                continue
+            frame_z = frame - float(np.mean(frame))
+            ac = np.correlate(frame_z, frame_z, mode="full")[win - 1:]
+            zero_val = float(ac[0])
+            if zero_val <= 1e-8:
+                continue
+            search = ac[min_lag:max_lag + 1]
+            if search.size == 0:
+                continue
+            best_rel = int(np.argmax(search))
+            clarity = float(search[best_rel]) / zero_val
+            if clarity >= 0.42:
+                lag = min_lag + best_rel
+                pitches.append(float(sr) / float(lag))
+        if len(pitches) < 2:
+            return 0.0
+        return float(np.median(pitches))
+
+    @classmethod
+    def annotate_speaker_turns(cls, segments: List[Dict[str, Any]], audio_path: Optional[str]) -> List[Dict[str, Any]]:
+        """Tag foreground segments with zero-VRAM CPU speaker labels (SPK_0, SPK_1, or UNKNOWN)."""
+        if not segments:
+            return segments
+        if not audio_path or not os.path.isfile(audio_path):
+            for seg in segments:
+                seg.setdefault("speaker_id", "UNKNOWN")
+            return segments
+
+        mid, _, sr = cls._load_wav_pcm(audio_path)
+        if mid is None or sr <= 0:
+            for seg in segments:
+                seg.setdefault("speaker_id", "UNKNOWN")
+            return segments
+
+        feats: List[Tuple[int, float, Optional[np.ndarray], float]] = []
+        for idx, seg in enumerate(segments):
+            st = float(seg.get("start", 0.0) or 0.0)
+            en = float(seg.get("end", st) or st)
+            dur = max(0.0, en - st)
+            if dur < 0.55:
+                seg["speaker_id"] = "UNKNOWN"
+                continue
+            timbre = cls._segment_timbre(mid, sr, st, en)
+            pitch = cls._segment_pitch_hz(mid, sr, st, en)
+            if timbre is None and pitch <= 0.0:
+                seg["speaker_id"] = "UNKNOWN"
+                continue
+            feats.append((idx, dur, timbre, pitch))
+
+        if not feats:
+            return segments
+
+        # Sequential centroid clustering over timbre + log2(pitch) (max 3 speakers so noise never fractures)
+        clusters: List[Dict[str, Any]] = []
+        raw_assignments: Dict[int, int] = {}
+
+        def _distance_ok(c: Dict[str, Any], timbre: Optional[np.ndarray], pitch: float) -> Tuple[bool, float]:
+            c_timbre = c["timbre_sum"]
+            c_norm = float(np.linalg.norm(c_timbre))
+            sim = 1.0
+            if timbre is not None and c_norm > 1e-8:
+                sim = float(np.dot(timbre, c_timbre / c_norm))
+            oct_diff = 0.0
+            if pitch > 0.0 and c["pitches"]:
+                med_p = float(np.median(c["pitches"]))
+                oct_diff = abs(math.log2(max(40.0, pitch) / max(40.0, med_p)))
+            same = (sim >= 0.80 and oct_diff <= 0.34) or (timbre is None and oct_diff <= 0.25)
+            score = (1.0 - sim) + oct_diff * 0.85
+            return same, score
+
+        for seg_idx, dur, timbre, pitch in feats:
+            best_cid = -1
+            best_score = 999.0
+            for cid, cl in enumerate(clusters):
+                same, sc = _distance_ok(cl, timbre, pitch)
+                if same and sc < best_score:
+                    best_score = sc
+                    best_cid = cid
+
+            if best_cid == -1:
+                if len(clusters) < 3 and (dur >= 1.1 or not clusters):
+                    cid = len(clusters)
+                    clusters.append({
+                        "cid": cid,
+                        "dur": dur,
+                        "count": 1,
+                        "timbre_sum": timbre.copy() if timbre is not None else np.zeros(20, dtype=np.float32),
+                        "pitches": [pitch] if pitch > 0.0 else [],
+                    })
+                    raw_assignments[seg_idx] = cid
+                else:
+                    raw_assignments[seg_idx] = -1  # Ambiguous / short interjection
+            else:
+                cl = clusters[best_cid]
+                cl["dur"] += dur
+                cl["count"] += 1
+                if timbre is not None:
+                    cl["timbre_sum"] = cl["timbre_sum"] + timbre
+                if pitch > 0.0:
+                    cl["pitches"].append(pitch)
+                raw_assignments[seg_idx] = best_cid
+
+        # Merge tiny singleton clusters into nearest valid cluster or UNKNOWN, then rank SPK_0 by total speech time
+        valid_clusters = [c for c in clusters if c["count"] >= 2 or (len(clusters) == 1 and c["count"] >= 1)]
+        valid_clusters.sort(key=lambda c: c["dur"], reverse=True)
+        cid_map = {c["cid"]: f"SPK_{rank}" for rank, c in enumerate(valid_clusters)}
+
+        for idx, seg in enumerate(segments):
+            raw_cid = raw_assignments.get(idx, -1)
+            seg["speaker_id"] = cid_map.get(raw_cid, "UNKNOWN")
+        return segments
+
     def _filter_background_segments(
         self,
         segment_list: List[Any],
@@ -264,6 +401,8 @@ class Transcriber:
         audio_path: str,
         language: Optional[str] = None,
         progress_callback=None,
+        hotwords: Optional[str] = None,
+        annotate_speakers: bool = True,
     ) -> List[Dict[str, Any]]:
         """Transcribe foreground streamer speech and return word-level sentence segments."""
         self._ensure_model()
@@ -277,6 +416,11 @@ class Transcriber:
             min_silence_duration_ms=450,
             speech_pad_ms=180,
         )
+        resolved_hotwords = (
+            DEFAULT_WHISPER_CREATOR_HOTWORDS
+            if hotwords is None
+            else str(hotwords).strip()
+        )
         transcribe_kwargs = dict(
             language=language,
             beam_size=5,
@@ -288,6 +432,8 @@ class Transcriber:
             condition_on_previous_text=False,
             hallucination_silence_threshold=1.5,
         )
+        if resolved_hotwords:
+            transcribe_kwargs["hotwords"] = resolved_hotwords
 
         # Feed centered mono track directly into Whisper when 16kHz stereo WAV is present
         mid_pcm, side_pcm, sr = self._load_wav_pcm(audio_path)
@@ -335,6 +481,14 @@ class Transcriber:
                 self._split_segment_into_sentences(segment.start, segment.end, segment.text, words)
             )
 
+        if results:
+            active_hints = [
+                h.strip() for h in (resolved_hotwords or "").split(",") if h.strip()
+            ]
+            fix_transcript_creator_spelling(results, active_creators=active_hints or None)
+            if annotate_speakers:
+                self.annotate_speaker_turns(results, audio_path)
+
         if progress_callback:
             progress_callback(1.0, "transcribing", f"Transcription complete: {len(results)} segments")
 
@@ -346,6 +500,7 @@ class Transcriber:
         audio_path: str,
         chunk_duration: int = 1800,
         progress_callback=None,
+        hotwords: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Transcribe long audio by splitting into chunks (supports 1-24 hour streams)."""
         if not os.path.exists(audio_path) or os.path.getsize(audio_path) < 1024:
@@ -366,7 +521,7 @@ class Transcriber:
             total_duration = 0.0
 
         if total_duration <= chunk_duration:
-            return self.transcribe(audio_path, progress_callback=progress_callback)
+            return self.transcribe(audio_path, progress_callback=progress_callback, hotwords=hotwords)
 
         logger.info(f"Long audio detected ({total_duration:.1f}s), chunking...")
 
@@ -387,7 +542,7 @@ class Transcriber:
             self._extract_audio_chunk(audio_path, chunk_path, start, end)
 
             if os.path.exists(chunk_path) and os.path.getsize(chunk_path) > 1024:
-                chunk_segments = self.transcribe(chunk_path)
+                chunk_segments = self.transcribe(chunk_path, hotwords=hotwords, annotate_speakers=False)
                 for seg in chunk_segments:
                     seg['start'] += start
                     seg['end'] += start
@@ -401,6 +556,9 @@ class Transcriber:
                     os.remove(chunk_path)
             except OSError:
                 pass
+
+        if all_segments:
+            self.annotate_speaker_turns(all_segments, audio_path)
 
         if progress_callback:
             progress_callback(1.0, "transcribing", f"Long transcription complete: {len(all_segments)} segments")

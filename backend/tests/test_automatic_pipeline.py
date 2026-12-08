@@ -189,6 +189,14 @@ class TestAutomaticPipeline(unittest.TestCase):
         self.assertGreaterEqual(expanded.end_time - expanded.start_time, 25.0)
         self.assertLessEqual(expanded.end_time - expanded.start_time, 45.0)
 
+        # Verify 9-14s reactions stay tight (~17-20s) even when max_duration=60 (no forced 45-60s bloat)
+        tight_cfg = ClipConfig(min_duration=15, max_duration=60, target_count=3)
+        tight_cand = {"start": 100.0, "end": 111.0, "text": "Wait what just happened?!", "score": 0.9, "reasons": ["exclamation"]}
+        tight_m = detector._create_fallback_moment(tight_cand, config=tight_cfg, video_duration=300.0)
+        self.assertIsNotNone(tight_m)
+        self.assertGreaterEqual(tight_m.end_time - tight_m.start_time, 15.0)
+        self.assertLessEqual(tight_m.end_time - tight_m.start_time, 22.0)
+
         # Verify quality floor skips boring <0.55 filler when genuine strong moments exist
         mixed_moments = [
             Moment(start_time=10.0, end_time=30.0, score=0.85, category="funny", description="Strong", transcript_segment="Hahaha no way"),
@@ -198,6 +206,13 @@ class TestAutomaticPipeline(unittest.TestCase):
         ranked = detector._rank_and_filter(mixed_moments, ClipConfig(min_duration=15, max_duration=30, target_count=5))
         self.assertEqual(len(ranked), 2)
         self.assertTrue(all(m.score >= 0.55 for m in ranked))
+
+        # When strong (>=0.55) count is below target_count, moderate >=0.45 moments fill remaining slots cleanly
+        moderate_mix = mixed_moments + [
+            Moment(start_time=140.0, end_time=165.0, score=0.50, category="funny", description="Good banter", transcript_segment="That was actually clean"),
+        ]
+        ranked_topup = detector._rank_and_filter(moderate_mix, ClipConfig(min_duration=15, max_duration=30, target_count=5))
+        self.assertEqual(len(ranked_topup), 3)
 
     def test_ass_subtitle_alpha_and_escaping(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1032,6 +1047,7 @@ class TestAutomaticPipeline(unittest.TestCase):
     def test_12_audio_first_url_section_download_and_render(self):
         """Verify Audio-First VOD mode skips full 1080p download, picks audio-only for long URLs, and fetches only clip sections."""
         from unittest.mock import patch
+        import shutil
         from backend.models.schemas import Moment
         from backend.services.downloader import VideoDownloader
         from backend.services.media_cache import MediaCache
@@ -1592,6 +1608,499 @@ class TestAutomaticPipeline(unittest.TestCase):
         # Second distinct event loop gets a fresh Semaphore without loop-binding errors
         asyncio.run(run_batch())
         self.assertEqual(max_active, 1)
+
+    def test_18_batch_hooks_and_large_vod_single_download(self):
+        """Verify batched Ollama hooks + guest filtering and single full-1080p batch download on <=90m VODs."""
+        from unittest.mock import patch
+        import shutil
+        from backend.models.schemas import Moment
+        from backend.services.downloader import VideoDownloader
+        from backend.services.media_cache import MediaCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            assembler = ClipAssembler(output_dir=str(tmp_path / "out"), temp_dir=str(tmp_path / "tmp"))
+            moments = [
+                Moment(
+                    start_time=i * 10.0,
+                    end_time=i * 10.0 + 20.0,
+                    score=0.9,
+                    category="funny",
+                    description="Big gaming fail",
+                    transcript_segment="Yo Lampy watch me hit this wild jump right now" if i == 1 else "Bro this jump is insane right now",
+                )
+                for i in range(4)
+            ]
+
+            call_count = 0
+
+            class FakeResp:
+                def __init__(self, body: dict):
+                    self._data = json.dumps(body).encode("utf-8")
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def read(self):
+                    return self._data
+
+            def fake_urlopen(req, timeout=60):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    # Batch response: clip 2 mentions forbidden guest "Lampy" + disallowed emoji "🎉"
+                    return FakeResp({
+                        "response": json.dumps({
+                            "hooks": [
+                                {"id": 1, "hook": "Insane jump moment 🔥🎉"},
+                                {"id": 2, "hook": "LosPollos yells at Lampy on stream"},
+                                {"id": 3, "hook": "Nobody expected that crash 😭"},
+                                {"id": 4, "hook": "Chat lost it right here 💀"},
+                            ]
+                        })
+                    })
+                # Single-item fallback only for rejected clip 2
+                return FakeResp({"response": "LosPollos misses the jump completely 😭"})
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                hooks = assembler._generate_hooks_for_moments(
+                    moments,
+                    enable_hook_banner=True,
+                    enable_emojis=True,
+                    streamer_name="LosPollos",
+                )
+
+            self.assertEqual(call_count, 2)  # 1 batch call for 4 clips + 1 retry ONLY for rejected clip 2
+            self.assertEqual(hooks[0], "Insane jump moment 🔥")  # 🎉 stripped by 7-emoji filter
+            self.assertNotIn("Lampy", hooks[1])
+            self.assertIn("LosPollos", hooks[1])
+            self.assertEqual(hooks[2], "Nobody expected that crash 😭")
+            self.assertEqual(hooks[3], "Chat lost it right here 💀")
+
+            # Verify downloader chooses full 1080p upfront when target_count >= 10 on <=90m VOD
+            src_mp4 = str(tmp_path / "vod40m.mp4")
+            subprocess.run(
+                [
+                    FFMPEG, "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=30:d=4",
+                    "-f", "lavfi", "-t", "4", "-i", "anullsrc=r=48000:cl=stereo",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", src_mp4,
+                ],
+                check=True,
+                capture_output=True,
+            )
+            cache = MediaCache(cache_dir=str(tmp_path / "cache"))
+            dl = VideoDownloader(output_dir=str(tmp_path / "dl"), cache=cache)
+            seen_formats = []
+
+            class FakeBatchYDL:
+                def __init__(self, opts):
+                    self.opts = opts
+                    seen_formats.append(opts.get("format"))
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def extract_info(self, url, download=True):
+                    if not download:
+                        return {
+                            "duration": 2400.0,
+                            "title": "40m Stream",
+                            "formats": [{"vcodec": "none", "acodec": "aac"}],
+                        }
+                    return {"id": "b1", "ext": "mp4", "title": "40m Stream"}
+                def prepare_filename(self, info):
+                    target = str(tmp_path / "dl" / "b30_stream.mp4")
+                    shutil.copyfile(src_mp4, target)
+                    return target
+
+            job_30 = ClipJob(
+                id="b30",
+                input=VideoInput(
+                    source_type=VideoSourceType.YOUTUBE,
+                    url="https://www.youtube.com/watch?v=batch30vod99",
+                    clip_config=ClipConfig(target_count=30),
+                ),
+            )
+            with patch("backend.services.downloader.yt_dlp.YoutubeDL", FakeBatchYDL):
+                out_path = dl.download(job_30)
+            self.assertTrue(os.path.isfile(out_path))
+            self.assertNotIn("bestaudio/best", seen_formats)
+
+    def test_19_background_fill_hook_above_and_subs_below_middle_video(self):
+        """Verify background_fill (50/50 Split OFF) places hook above middle video and subtitles below it."""
+        import cv2
+        import numpy as np
+        import shutil
+        from backend.models.schemas import Moment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_bg = str(tmp_path / "bg_src.mp4")
+            subprocess.run(
+                [
+                    FFMPEG, "-y",
+                    "-f", "lavfi", "-i", "color=c=#1e40af:size=1280x720:rate=30:d=5",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", src_bg,
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            assembler = ClipAssembler(output_dir=str(tmp_path / "out"), temp_dir=str(tmp_path / "tmp"))
+            cfg = ClipConfig(
+                min_duration=15,
+                max_duration=20,
+                target_count=1,
+                layout_mode=LayoutMode.BACKGROUND_FILL,
+                enable_facecam=False,
+                enable_hook_banner=True,
+                enable_subtitles=True,
+                subtitle_style="word_pop",
+                subtitle_font_size=48,
+                subtitle_vertical_position=0.42,
+                caption_vertical_position=0.50,
+                hook_theme="light",
+                render_quality="fast",
+            )
+            moment = Moment(
+                start_time=0.0,
+                end_time=4.5,
+                score=0.95,
+                category="hype",
+                description="Insane stream reaction",
+                transcript_segment="THIS IS CLEANLY BELOW MIDDLE VIDEO",
+                hook_text="THIS HOOK CAPTION SITS ABOVE THE VIDEO 🔥",
+            )
+            transcript = [
+                {
+                    "start": 0.5,
+                    "end": 4.0,
+                    "text": "THIS IS CLEANLY BELOW MIDDLE VIDEO",
+                    "words": [
+                        {"word": "THIS", "start": 0.5, "end": 1.1},
+                        {"word": "IS", "start": 1.1, "end": 1.8},
+                        {"word": "BELOW", "start": 1.8, "end": 2.6},
+                        {"word": "VIDEO", "start": 2.6, "end": 3.5},
+                    ],
+                }
+            ]
+            job = ClipJob(
+                id="bgfill1",
+                input=VideoInput(source_type=VideoSourceType.LOCAL, file_path=src_bg, clip_config=cfg),
+                source_video_path=src_bg,
+                video_duration=5.0,
+                moments=[moment],
+            )
+
+            t_file = tmp_path / "tmp" / "bgfill1_transcript.json"
+            t_file.parent.mkdir(parents=True, exist_ok=True)
+            t_file.write_text(json.dumps(transcript), encoding="utf-8")
+
+            rendered = assembler.render_approved_moments(job)
+            self.assertEqual(len(rendered), 1)
+            out_mp4 = rendered[0]
+            self.assertTrue(Path(out_mp4).exists())
+
+            # Inspect frame at t=1.4s:
+            # Middle 16:9 video is y=656..1264 (blue #1e40af).
+            # White light-theme hook card pixels (luminance >= 220) must be strictly above y=656,
+            # while white/yellow subtitle pixels must be strictly below y=1264 (NOT inside 656..1264!).
+            frame_png = tmp_path / "bgfill_check.png"
+            subprocess.run(
+                [FFMPEG, "-y", "-ss", "1.4", "-i", out_mp4, "-frames:v", "1", str(frame_png)],
+                check=True,
+                capture_output=True,
+            )
+            img = cv2.imread(str(frame_png))
+            self.assertIsNotNone(img)
+            self.assertEqual(img.shape[:2], (1920, 1080))
+
+            # Middle video band y=680..1240 must have ZERO bright white/yellow caption/subtitle overlays
+            mid_band = img[680:1240, 120:960]
+            mid_bright = np.sum((mid_band[:, :, 2] > 210) & (mid_band[:, :, 1] > 200))
+            self.assertEqual(int(mid_bright), 0, "Found caption/subtitle pixels overlapping middle video!")
+
+            # Top blurred band y=0..640 must contain the bright white hook card
+            top_band = img[0:640, 120:960]
+            top_bright = np.sum((top_band[:, :, 2] > 220) & (top_band[:, :, 1] > 220) & (top_band[:, :, 0] > 220))
+            self.assertGreater(int(top_bright), 2000, "Expected hook card above middle video")
+
+            # Bottom blurred band y=1280..1850 must contain the speech subtitles
+            bot_band = img[1280:1850, 120:960]
+            bot_bright = np.sum((bot_band[:, :, 2] > 200) & (bot_band[:, :, 1] > 180))
+            self.assertGreater(int(bot_bright), 300, "Expected speech subtitles below middle video")
+
+    def test_20_cohost_title_and_windows_ocr_detection(self):
+        """Verify free co-streamer detection from titles/filenames + Windows OCR allows verified other creators in hooks."""
+        from unittest.mock import patch
+        import cv2
+        import numpy as np
+        from backend.models.schemas import Moment
+        from backend.services.media_cache import extract_cohosts_from_text, extract_ocr_confirmed_names
+        from backend.services.video_processor import VideoProcessor
+
+        co_title = extract_cohosts_from_text("LosPollos & N3on Play NBA 2K ft. Clix", main_streamer="LosPollos")
+        self.assertEqual(co_title, ["N3on", "Clix"])
+        co_with = extract_cohosts_from_text("Playing GTA 6 with Lacy, Stabber and Ron", main_streamer="LosPollos")
+        self.assertEqual(co_with, ["Lacy", "Stabber", "Ron"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vid_path = str(tmp_path / "ocr_vid.mp4")
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(vid_path, fourcc, 10.0, (960, 540))
+            frame = np.zeros((540, 960, 3), dtype=np.uint8)
+            cv2.putText(frame, "Discord Call: Clix  N3on", (40, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3)
+            for _ in range(20):
+                writer.write(frame)
+            writer.release()
+
+            vp = VideoProcessor()
+            ocr_texts = vp.ocr_clip_samples([(vid_path, 1.0)])
+            self.assertEqual(len(ocr_texts), 1)
+            self.assertTrue("clix" in ocr_texts[0].lower(), f"Expected Clix in OCR text, got: {ocr_texts[0]!r}")
+
+            confirmed = extract_ocr_confirmed_names(ocr_texts[0], transcript_names=["N3on", "Mike"], main_streamer="LosPollos")
+            self.assertIn("N3on", confirmed)
+            self.assertNotIn("Mike", confirmed)
+
+            # Hook generator allows confirmed co-hosts while still rejecting unconfirmed guest names
+            assembler = ClipAssembler(output_dir=str(tmp_path / "out"), temp_dir=str(tmp_path / "tmp"))
+            moments = [
+                Moment(start_time=0.0, end_time=18.0, score=0.9, category="funny", description="Collab", transcript_segment="Yo N3on why did Clix just do that"),
+                Moment(start_time=20.0, end_time=38.0, score=0.9, category="funny", description="Unverified", transcript_segment="Yo Lampy wait up"),
+            ]
+
+            class FakeResp:
+                def __init__(self, body: dict):
+                    self._data = json.dumps(body).encode("utf-8")
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def read(self):
+                    return self._data
+
+            calls = []
+            def fake_urlopen(req, timeout=60):
+                calls.append(json.loads(req.data.decode("utf-8")).get("prompt", ""))
+                if len(calls) == 1:
+                    return FakeResp({
+                        "response": json.dumps({
+                            "hooks": [
+                                {"id": 1, "hook": "N3on and Clix shock LosPollos right here 😭"},
+                                {"id": 2, "hook": "Lampy loses it on stream 💀"},
+                            ]
+                        })
+                    })
+                return FakeResp({"response": "Unbelievable reaction catches everyone off guard 💀"})
+
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                hooks = assembler._generate_hooks_for_moments(
+                    moments,
+                    enable_hook_banner=True,
+                    enable_emojis=True,
+                    streamer_name="LosPollos",
+                    clip_cohosts=[["N3on", "Clix"], []],
+                )
+            self.assertIn("N3on", hooks[0])
+            self.assertIn("Clix", hooks[0])
+            self.assertNotIn("Lampy", hooks[1])
+            self.assertIn("CONFIRMED OTHER CREATORS / PEOPLE ON STREAM: N3on, Clix", calls[0])
+
+    def test_21_local_multispeaker_participants_and_interaction_hooks(self):
+        """Verify 100% local filename co-host ID, CPU speaker separation, participant/turn preservation, and interaction hooks."""
+        import wave
+        from unittest.mock import patch
+        import numpy as np
+        from backend.models.schemas import Moment
+        from backend.services.creator_detector import CreatorDetector, match_embedding
+        from backend.services.media_cache import (
+            extract_cohosts_from_text,
+            extract_creators_from_metadata,
+            extract_streamer_from_filename,
+            fix_transcript_creator_spelling,
+        )
+        from backend.services.transcriber import Transcriber
+
+        # 1) Hyphenated local filename & rich online VOD metadata co-host extraction
+        local_name = "2026-11-30-n3on-n3on-x-nevaeh-special-surprise.mp4"
+        self.assertEqual(extract_streamer_from_filename(local_name), "N3on")
+        self.assertEqual(extract_cohosts_from_text(Path(local_name).stem, main_streamer="N3on"), ["Nevaeh"])
+
+        vod_info = {
+            "title": "Insane Stream Night",
+            "description": "Special stream with @navaeh and Adin Ross tonight!\nfeat. neon",
+            "tags": ["N3on", "navaeh", "irl"],
+            "chapters": [{"title": "Intro with Sketch"}],
+        }
+        creators = extract_creators_from_metadata(vod_info, main_streamer="LosPollos")
+        self.assertIn("Nevaeh", creators)
+        self.assertIn("Adin Ross", creators)
+        self.assertIn("N3on", creators)
+        self.assertIn("Sketch", creators)
+
+        title_only = "Nevaeh And Neon  Hawaii Day 1 Full Live Kick Stream 11/23/26 #Nevaeh #Neon"
+        self.assertEqual(extract_creators_from_metadata(title=title_only), ["Nevaeh", "N3on"])
+        self.assertEqual(ClipAssembler._clean_hook_description("Loud hype reaction"), "")
+        self.assertNotIn("Honolulu", ClipAssembler._extract_transcript_guest_names("Rodeo in Honolulu and Starbucks"))
+
+        # 2) Whisper transcript creator spelling fixes
+        segs = [
+            {
+                "start": 0.0,
+                "end": 3.0,
+                "text": "neon and naevah reacted to that clip in Hawaii",
+                "words": [
+                    {"word": "neon", "start": 0.1, "end": 0.4},
+                    {"word": "and", "start": 0.4, "end": 0.6},
+                    {"word": "naevah", "start": 0.6, "end": 1.0},
+                ],
+            }
+        ]
+        fix_transcript_creator_spelling(segs, active_creators=["N3on", "Nevaeh"])
+        self.assertTrue(segs[0]["text"].startswith("N3on and Nevaeh"))
+        self.assertEqual(segs[0]["words"][0]["word"], "N3on")
+        self.assertEqual(segs[0]["words"][2]["word"], "Nevaeh")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 3) Zero-VRAM CPU speaker turn separation across dual vocal pitches (~120 Hz vs ~240 Hz)
+            sr = 16000
+            dur_s = 12.0
+            t = np.linspace(0, dur_s, int(sr * dur_s), endpoint=False)
+            sig = np.zeros_like(t)
+            for s_t, e_t, f0 in ((0.5, 2.8, 120.0), (3.2, 5.2, 240.0), (5.8, 8.5, 120.0), (9.0, 11.2, 240.0)):
+                m = (t >= s_t) & (t <= e_t)
+                sig[m] = 0.28 * np.sin(2.0 * np.pi * f0 * t[m]) + 0.14 * np.sin(2.0 * np.pi * (2.0 * f0) * t[m])
+            wav_path = str(tmp_path / "dual_speakers.wav")
+            pcm16 = (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16)
+            with wave.open(wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm16.tobytes())
+
+            diar_segs = [
+                {"start": 0.5, "end": 2.8, "text": "Look at what I just bought", "words": []},
+                {"start": 3.2, "end": 5.2, "text": "Wait what did you actually do?", "words": []},
+                {"start": 5.8, "end": 8.5, "text": "I surprised you right here", "words": []},
+                {"start": 9.0, "end": 11.2, "text": "No way you actually did that!", "words": []},
+            ]
+            Transcriber.annotate_speaker_turns(diar_segs, wav_path)
+            self.assertIn(diar_segs[0]["speaker_id"], ("SPK_0", "SPK_1"))
+            self.assertEqual(diar_segs[0]["speaker_id"], diar_segs[2]["speaker_id"])
+            self.assertEqual(diar_segs[1]["speaker_id"], diar_segs[3]["speaker_id"])
+            self.assertNotEqual(diar_segs[0]["speaker_id"], diar_segs[1]["speaker_id"])
+
+            # 4) MomentDetector preserves participants & setup+clip speaker turns into Moment
+            det = MomentDetector()
+            det._ollama_unavailable = True
+            cand = {"start": 3.0, "end": 11.5, "text": "Wait what did you actually do?!", "score": 0.9, "reasons": ["exclamation"]}
+            m_preserved = det._create_fallback_moment(
+                cand,
+                config=ClipConfig(min_duration=15, max_duration=30),
+                video_duration=20.0,
+                transcript=diar_segs,
+                known_participants=["N3on", "Nevaeh"],
+            )
+            self.assertIsNotNone(m_preserved)
+            self.assertEqual(m_preserved.participants, ["N3on", "Nevaeh"])
+            self.assertTrue(any("|SPK_" in turn for turn in m_preserved.speaker_turns))
+
+            # 5) InsightFace embedding store + multi-window aggregation structure
+            cd = CreatorDetector(creators_dir=tmp_path / "creators")
+            v_nevaeh = np.zeros(512, dtype=np.float32)
+            v_nevaeh[0] = 1.0
+            self.assertTrue(cd.add_embedding("naevah", v_nevaeh))
+            probe = np.zeros(512, dtype=np.float32)
+            probe[0] = 0.99
+            matched = match_embedding(probe, CreatorDetector(creators_dir=tmp_path / "creators")._gallery, threshold=0.36)
+            self.assertEqual(matched[0], "Nevaeh")
+
+            # 6) 100% local Ollama batched interaction-aware hooks (Mixed Case, actor/reactor, no Gemini API calls)
+            assembler = ClipAssembler(output_dir=str(tmp_path / "out"), temp_dir=str(tmp_path / "tmp"))
+            batch_moments = [
+                Moment(
+                    start_time=3.0,
+                    end_time=18.0,
+                    score=0.95,
+                    category="reaction",
+                    description="Surprise moment",
+                    transcript_segment="Wait what did you actually do?",
+                    speaker_turns=[
+                        "[0.5s|setup|SPK_0] Look at what I just bought",
+                        "[3.2s|clip|SPK_1] Wait what did you actually do?",
+                    ],
+                    participants=["N3on", "Nevaeh"],
+                ),
+                Moment(
+                    start_time=30.0,
+                    end_time=46.0,
+                    score=0.88,
+                    category="funny",
+                    description="Reaction moment",
+                    transcript_segment="Bro nobody expected that!",
+                    speaker_turns=["[31.0s|clip|UNKNOWN] Bro nobody expected that!"],
+                ),
+            ]
+
+            class FakeHTTPResp:
+                def __init__(self, body: dict):
+                    self._data = json.dumps(body).encode("utf-8")
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def read(self):
+                    return self._data
+
+            prompts_seen = []
+
+            def fake_local_ollama(req, timeout=60):
+                url_str = getattr(req, "full_url", "")
+                self.assertIn("127.0.0.1:11434", url_str)
+                prompts_seen.append(json.loads(req.data.decode("utf-8")).get("prompt", ""))
+                return FakeHTTPResp({
+                    "response": json.dumps({
+                        "hooks": [
+                            {
+                                "id": 1,
+                                "actor": "N3on",
+                                "reactor": "Nevaeh",
+                                "hook": "N3on caught Nevaeh off guard 😭",
+                            },
+                            {
+                                "id": 2,
+                                "actor": "unknown",
+                                "reactor": "unknown",
+                                "hook": "Nobody was expecting that 💀",
+                            },
+                        ]
+                    })
+                })
+
+            with patch("urllib.request.urlopen", side_effect=fake_local_ollama):
+                hooks_local = assembler._generate_hooks_for_moments(
+                    batch_moments,
+                    enable_hook_banner=True,
+                    enable_emojis=True,
+                    streamer_name="N3on",
+                    video_title="Nevaeh And Neon Hawaii Stream",
+                    clip_cohosts=[["Nevaeh"], []],
+                )
+            self.assertEqual(len(prompts_seen), 1)
+            self.assertIn("Speaker A (N3on, primary)", prompts_seen[0])
+            self.assertIn("Speaker B (Nevaeh)", prompts_seen[0])
+            self.assertIn("Setup / Trigger Turns", prompts_seen[0])
+            self.assertIn("Mixed Case (never ALL CAPS)", prompts_seen[0])
+            self.assertEqual(hooks_local[0], "N3on caught Nevaeh off guard 😭")
+            self.assertFalse(hooks_local[0].isupper())
+            self.assertEqual(batch_moments[0].interaction_summary, "actor=N3on, reactor=Nevaeh")
+            self.assertEqual(hooks_local[1], "Nobody was expecting that 💀")
 
 
 if __name__ == "__main__":

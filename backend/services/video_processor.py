@@ -576,7 +576,9 @@ class VideoProcessor:
                     )
             filters.append("[cam][game]vstack=inputs=2,format=yuv420p[v_main]")
             vlabel = '[v_main]'
+            bg_fg_top_y: Optional[float] = None
         else:
+            bg_fg_top_y = None
             gp_rect = self._trim_black_ui_bars(
                 input_path, {"x": 0, "y": 0, "w": src_w, "h": src_h}, start, duration, gray_frames=main_gray
             )
@@ -589,6 +591,9 @@ class VideoProcessor:
                 main_in = "[src_main]"
 
             if layout_val == 'background_fill':
+                fg_scale = min(target_w / max(1, gp_rect['w']), target_h / max(1, gp_rect['h']))
+                fg_h = max(2, int(round(gp_rect['h'] * fg_scale)))
+                bg_fg_top_y = (target_h - fg_h) / 2.0
                 filters.append(
                     f"{main_in}crop={gp_rect['w']}:{gp_rect['h']}:{gp_rect['x']}:{gp_rect['y']},split=2[bg][fg];"
                     f"[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
@@ -645,6 +650,10 @@ class VideoProcessor:
 
         # Contextual hook banner: render RGBA PNG via Edge for original full-color emojis + rounded corners,
         # falling back cleanly to ASS subtitles if Edge is unavailable.
+        kick_slug = normalize_kick_streamer_overlay(getattr(config, 'kick_streamer_overlay', None))
+        has_kick_overlay = bool(
+            allow_kick_overlay and kick_slug and (KICK_LAYERS_DIR / f"{kick_slug}.png").exists()
+        )
         hook_bottom_y: Optional[int] = None
         if hook_text and hook_text.strip():
             fs = int(getattr(config, 'caption_font_size', 44))
@@ -658,13 +667,23 @@ class VideoProcessor:
             end_t = duration if dur <= 0 else min(duration, dur)
             temp_dir = DEFAULT_TEMP_DIR
 
+            # In background_fill (50/50 Split OFF), keep hook caption (and optional Kick bar) cleanly
+            # in the top blurred zone ABOVE the centered middle video instead of overlapping it.
+            eff_vy = vy
+            max_hook_bottom: Optional[int] = None
+            if layout_val == 'background_fill' and bg_fg_top_y is not None and bg_fg_top_y >= 220:
+                kick_reserve = 135 if has_kick_overlay else 28
+                max_hook_bottom = max(120, int(bg_fg_top_y - kick_reserve))
+                anchor_center_px = max(125.0, float(max_hook_bottom) - 90.0)
+                eff_vy = min(vy, anchor_center_px / float(target_h))
+
             hook_png = self._render_hook_png(
                 hook_text=hook_text,
                 target_w=target_w,
                 target_h=target_h,
                 fs=fs,
                 vx=vx,
-                vy=vy,
+                vy=eff_vy,
                 width_pct=width_pct,
                 opacity=opacity,
                 radius=padding,
@@ -672,6 +691,7 @@ class VideoProcessor:
                 theme=theme,
             )
             if hook_png:
+                hook_shift_y = 0
                 try:
                     import cv2
                     import numpy as np
@@ -679,7 +699,11 @@ class VideoProcessor:
                     if hook_rgba is not None and hook_rgba.ndim == 3 and hook_rgba.shape[2] == 4:
                         solid_ys = np.where(hook_rgba[:, :, 3] > 40)[0]
                         if len(solid_ys):
+                            hook_top_y = int(solid_ys.min())
                             hook_bottom_y = int(solid_ys.max())
+                            if max_hook_bottom is not None and hook_bottom_y > max_hook_bottom:
+                                hook_shift_y = max(-(hook_top_y - 36), max_hook_bottom - hook_bottom_y)
+                                hook_bottom_y += hook_shift_y
                 except Exception:
                     pass
                 temp_files.append(hook_png)
@@ -687,7 +711,7 @@ class VideoProcessor:
                 input_args.extend(['-i', hook_png])
                 filters.append(
                     f"[{hook_idx}:v]format=rgba[hook_rgba];"
-                    f"{vlabel}[hook_rgba]overlay=0:0:enable='between(t,0,{end_t:.3f})'[v_hook]"
+                    f"{vlabel}[hook_rgba]overlay=0:{hook_shift_y}:enable='between(t,0,{end_t:.3f})'[v_hook]"
                 )
                 vlabel = '[v_hook]'
             else:
@@ -703,11 +727,11 @@ class VideoProcessor:
 
                 ass_alpha = round((1.0 - max(0.0, min(1.0, opacity))) * 255)
                 px = max(120, min(target_w - 120, int(target_w * vx)))
-                py = max(80, min(target_h - 80, int(target_h * vy)))
-                hook_bottom_y = min(
-                    target_h - 160,
-                    int(py + (len(wrapped_lines) * fs * 1.28) / 2 + padding),
-                )
+                py = max(80, min(target_h - 80, int(target_h * eff_vy)))
+                est_half_h = int((len(wrapped_lines) * fs * 1.28) / 2 + padding)
+                if max_hook_bottom is not None and (py + est_half_h) > max_hook_bottom:
+                    py = max(80, max_hook_bottom - est_half_h)
+                hook_bottom_y = min(target_h - 160, py + est_half_h)
                 eh = int(end_t // 3600)
                 em = int((end_t % 3600) // 60)
                 es = end_t % 60
@@ -743,8 +767,7 @@ class VideoProcessor:
                 filters.append(f"{vlabel}subtitles='{ass_hook_path}'[v_hook]")
                 vlabel = '[v_hook]'
 
-        kick_slug = normalize_kick_streamer_overlay(getattr(config, 'kick_streamer_overlay', None))
-        if allow_kick_overlay and kick_slug:
+        if has_kick_overlay:
             layer_file = KICK_LAYERS_DIR / f"{kick_slug}.png"
             if layer_file.exists():
                 import cv2
@@ -758,6 +781,8 @@ class VideoProcessor:
                     if hook_bottom_y is not None:
                         gap = max(22, int(target_h * 0.012))
                         base_y = hook_bottom_y + gap
+                    elif layout_val == 'background_fill' and bg_fg_top_y is not None and bg_fg_top_y >= 220:
+                        base_y = int(bg_fg_top_y - scaled_h - 24)
                     else:
                         vy = float(getattr(config, 'caption_vertical_position', 0.5))
                         base_y = int(target_h * vy) + 14
@@ -937,3 +962,124 @@ class VideoProcessor:
 
         result = subprocess.run(cmd, capture_output=True, text=True)
         return result.returncode == 0 and os.path.exists(output_path)
+
+    def ocr_clip_samples(self, samples: List[Tuple[str, float]]) -> List[str]:
+        """Run free built-in Windows WinRT OCR across 1 frame per clip sample (0 extra installs/VRAM)."""
+        if os.name != "nt" or not samples:
+            return [""] * len(samples)
+        try:
+            import cv2
+        except Exception:
+            return [""] * len(samples)
+
+        temp_dir = DEFAULT_TEMP_DIR
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        unique_keys: Dict[Tuple[str, int], str] = {}
+        sample_to_key: List[Optional[Tuple[str, int]]] = []
+        caps: Dict[str, Any] = {}
+        try:
+            for src_path, ts in samples:
+                if not src_path or not os.path.isfile(src_path):
+                    sample_to_key.append(None)
+                    continue
+                bucket = int(max(0.0, float(ts)) // 3)
+                key = (src_path, bucket)
+                sample_to_key.append(key)
+                if key in unique_keys:
+                    continue
+                cap = caps.get(src_path)
+                if cap is None:
+                    cap = cv2.VideoCapture(src_path)
+                    caps[src_path] = cap
+                if not cap.isOpened():
+                    continue
+                cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(ts)) * 1000.0)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                fd, png_path = tempfile.mkstemp(prefix="ocr_", suffix=".png", dir=str(temp_dir))
+                os.close(fd)
+                if cv2.imwrite(png_path, frame):
+                    unique_keys[key] = png_path
+                else:
+                    try:
+                        os.remove(png_path)
+                    except OSError:
+                        pass
+        finally:
+            for cap in caps.values():
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+        if not unique_keys:
+            return [""] * len(samples)
+
+        ps_path = None
+        results_by_png: Dict[str, str] = {}
+        try:
+            fd_ps, ps_path = tempfile.mkstemp(prefix="ocr_batch_", suffix=".ps1", dir=str(temp_dir))
+            ps_code = (
+                "param([string[]]$Paths)\n"
+                "Add-Type -AssemblyName System.Runtime.WindowsRuntime\n"
+                "$null = [System.IO.WindowsRuntimeStreamExtensions]\n"
+                "$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]\n"
+                "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]\n"
+                "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { "
+                "$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]\n"
+                "function Await($op, $type) { $m = $asTaskGeneric.MakeGenericMethod($type); return $m.Invoke($null, @($op)).GetAwaiter().GetResult() }\n"
+                "$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()\n"
+                "if (-not $engine) { exit 0 }\n"
+                "foreach ($fp in $Paths) {\n"
+                "  try {\n"
+                "    $fs = [System.IO.File]::OpenRead($fp)\n"
+                "    $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)\n"
+                "    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])\n"
+                "    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])\n"
+                "    $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])\n"
+                "    $stream.Dispose(); $fs.Dispose()\n"
+                "    $clean = ($res.Text -replace \"[\\r\\n]+\", \" \").Trim()\n"
+                "    Write-Output ($fp + \"`t\" + $clean)\n"
+                "  } catch {\n"
+                "    Write-Output ($fp + \"`t\")\n"
+                "  }\n"
+                "}\n"
+            )
+            with os.fdopen(fd_ps, "w", encoding="utf-8") as f:
+                f.write(ps_code)
+
+            png_list = list(unique_keys.values())
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path, *png_list]
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if "\t" in line:
+                        fp_key, txt = line.split("\t", 1)
+                        results_by_png[fp_key] = txt.strip()
+        except Exception as exc:
+            logger.debug("Windows OCR screen-name scan skipped (%s)", exc)
+        finally:
+            if ps_path and os.path.exists(ps_path):
+                try:
+                    os.remove(ps_path)
+                except OSError:
+                    pass
+            for png_p in unique_keys.values():
+                if os.path.exists(png_p):
+                    try:
+                        os.remove(png_p)
+                    except OSError:
+                        pass
+
+        out_texts: List[str] = []
+        for k in sample_to_key:
+            png_p = unique_keys.get(k) if k is not None else None
+            out_texts.append(results_by_png.get(png_p, "") if png_p else "")
+        return out_texts

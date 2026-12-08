@@ -103,6 +103,9 @@ class ClipConfig(BaseModel):
     render_quality: Literal["fast", "high"] = "fast"
     color_pop: bool = False
     ollama_model: str = "qwen2.5:7b"
+    enable_visual_hooks: bool = False
+    visual_hook_model: str = "gemma3:4b"
+    creator_hints: Optional[str] = None
     topic_focus: Optional[str] = None
     clip_range_start: Optional[float] = Field(default=None, ge=0.0)
     clip_range_end: Optional[float] = Field(default=None, gt=0.0)
@@ -131,6 +134,13 @@ class Moment(BaseModel):
     description: str
     transcript_segment: str
     hook_text: Optional[str] = None
+    participants: List[str] = Field(default_factory=list)
+    speaker_turns: List[str] = Field(default_factory=list)
+    interaction_summary: Optional[str] = None
+    # Strictly isolated visual identity & interaction metadata (never overwrites participants/interaction_summary)
+    visual_identities: List[str] = Field(default_factory=list)
+    visual_interaction_summary: Optional[str] = None
+    visual_analyzed: bool = False
 
 
 class ClipJob(BaseModel):

@@ -1,0 +1,157 @@
+{
+  "idle_before_mib": 161,
+  "idle_after_mib": 32,
+  "visual_disabled": {
+    "job_id": "e2e_off",
+    "enable_visual_hooks": false,
+    "elapsed_s": 175.54,
+    "peak_vram_mib": 4742,
+    "exported_count": 3,
+    "exported": [
+      {
+        "path": "C:\\Users\\NIRAJS~1\\AppData\\Local\\Temp\\tmpedl1et6m\\tmp\\staged\\e2e_off\\e2e_off_clip1_exciting.mp4",
+        "exists": true,
+        "size_kb": 29297.5
+      },
+      {
+        "path": "C:\\Users\\NIRAJS~1\\AppData\\Local\\Temp\\tmpedl1et6m\\tmp\\staged\\e2e_off\\e2e_off_clip2_shocking.mp4",
+        "exists": true,
+        "size_kb": 21299.4
+      },
+      {
+        "path": "C:\\Users\\NIRAJS~1\\AppData\\Local\\Temp\\tmpedl1et6m\\tmp\\staged\\e2e_off\\e2e_off_clip3_shocking.mp4",
+        "exists": true,
+        "size_kb": 22709.7
+      }
+    ],
+    "moments": [
+      {
+        "idx": 1,
+        "start": 550.38,
+        "end": 578.56,
+        "hook_text": "Nevaeh's reaction to the Nike pants 🥀",
+        "participants": [
+          "N3on",
+          "Nevaeh"
+        ],
+        "interaction_summary": "actor=Unknown speaker, reactor=Nevaeh",
+        "visual_identities": [],
+        "visual_interaction_summary": null,
+        "visual_analyzed": false
+      },
+      {
+        "idx": 2,
+        "start": 111.9,
+        "end": 135.9,
+        "hook_text": "Sudden scream reaction 🔥",
+        "participants": [
+          "N3on",
+          "Nevaeh"
+        ],
+        "interaction_summary": "actor=Unknown speaker, reactor=Streamer",
+        "visual_identities": [],
+        "visual_interaction_summary": null,
+        "visual_analyzed": false
+      },
+      {
+        "idx": 3,
+        "start": 154.9,
+        "end": 178.9,
+        "hook_text": "Nevaeh's reaction to the haircut 💀",
+        "participants": [
+          "N3on",
+          "Nevaeh"
+        ],
+        "interaction_summary": "actor=Unknown speaker, reactor=Nevaeh",
+        "visual_identities": [],
+        "visual_interaction_summary": null,
+        "visual_analyzed": false
+      }
+    ]
+  },
+  "visual_enabled": {
+    "job_id": "e2e_on",
+    "enable_visual_hooks": true,
+    "elapsed_s": 185.41,
+    "peak_vram_mib": 4190,
+    "exported_count": 3,
+    "exported": [
+      {
+        "path": "C:\\Users\\NIRAJS~1\\AppData\\Local\\Temp\\tmpedl1et6m\\tmp\\staged\\e2e_on\\e2e_on_clip1_shocking.mp4",
+        "exists": true,
+        "size_kb": 32654.9
+      },
+      {
+        "path": "C:\\Users\\NIRAJS~1\\AppData\\Local\\Temp\\tmpedl1et6m\\tmp\\staged\\e2e_on\\e2e_on_clip2_shocking.mp4",
+        "exists": true,
+        "size_kb": 25504.8
+      },
+      {
+        "path": "C:\\Users\\NIRAJS~1\\AppData\\Local\\Temp\\tmpedl1et6m\\tmp\\staged\\e2e_on\\e2e_on_clip3_exciting.mp4",
+        "exists": true,
+        "size_kb": 29299.8
+      }
+    ],
+    "moments": [
+      {
+        "idx": 1,
+        "start": 221.8,
+        "end": 261.9,
+        "hook_text": "N3on stares at phone, lost in thought 👀",
+        "participants": [
+          "N3on"
+        ],
+        "interaction_summary": null,
+        "visual_identities": [
+          "N3on"
+        ],
+        "visual_interaction_summary": "actor=N3on, reactor=unknown",
+        "visual_analyzed": true
+      },
+      {
+        "idx": 2,
+        "start": 621.9,
+        "end": 645.9,
+        "hook_text": "N3on laughs at phone 👀",
+        "participants": [
+          "N3on"
+        ],
+        "interaction_summary": null,
+        "visual_identities": [
+          "N3on"
+        ],
+        "visual_interaction_summary": "actor=N3on, reactor=unknown",
+        "visual_analyzed": true
+      },
+      {
+        "idx": 3,
+        "start": 550.38,
+        "end": 578.56,
+        "hook_text": "N3on chats, person laughs 💀",
+        "participants": [
+          "N3on"
+        ],
+        "interaction_summary": null,
+        "visual_identities": [
+          "N3on"
+        ],
+        "visual_interaction_summary": "actor=N3on, reactor=unknown",
+        "visual_analyzed": true
+      }
+    ]
+  },
+  "overhead_s": 9.87,
+  "review_flow": {
+    "prepare_s": 79.23,
+    "hooks_after_prepare": [
+      "N3on stares at phone, quality so bad? 👀",
+      "N3on in dark car, phone in hand, reaction intense! 👀"
+    ],
+    "visual_analyzed_flags": [
+      true,
+      true
+    ],
+    "render_approved_ok": true,
+    "hook_preserved": true
+  }
+}

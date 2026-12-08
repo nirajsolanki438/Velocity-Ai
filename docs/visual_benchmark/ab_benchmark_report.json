@@ -1,0 +1,297 @@
+{
+  "hardware": {
+    "idle_vram_mib": 32,
+    "final_idle_vram_mib": 32
+  },
+  "baseline": {
+    "total_s": 28.468,
+    "per_clip_s": 3.56,
+    "peak_vram_mib": 4190,
+    "unload_s": 0.011
+  },
+  "visual_pipeline": {
+    "frame_sampling_total_s": 8.797,
+    "gemma_per_clip_times_s": [
+      28.379,
+      2.714,
+      2.738,
+      3.689,
+      2.607,
+      2.705,
+      3.013,
+      3.609
+    ],
+    "gemma_first_load_s": 5.117,
+    "gemma_steady_avg_s": 3.01,
+    "gemma_peak_vram_mib": 3810,
+    "gemma_unload_s": 0.014,
+    "vram_between_models_mib": 32,
+    "qwen_compose_s": 18.51,
+    "qwen_peak_vram_mib": 4108,
+    "final_unload_s": 0.032
+  },
+  "comparisons": [
+    {
+      "clip": 1,
+      "start": 201.1,
+      "end": 229.6,
+      "duration": 28.5,
+      "category": "shocking",
+      "transcript": "Why is quality so bad? Bro, not this shit again, bro. I can't. Oh my god, bro.",
+      "speaker_turns": [
+        "[187.3s|setup|UNKNOWN] What?!",
+        "[187.6s|setup|SPK_1] Bro, who the hell should listen to TikTok to get tattoos and, uh, get buffed?",
+        "[192.8s|setup|UNKNOWN] Stuff like",
+        "[198.4s|setup|SPK_1] that.",
+        "[221.3s|clip|SPK_0] Why is quality so bad?",
+        "[223.6s|clip|SPK_1] Bro, not this shit again, bro.",
+        "[225.1s|clip|UNKNOWN] I can't.",
+        "[225.6s|clip|SPK_2] Oh my god, bro."
+      ],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip01_f1_setup_203.1s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip01_f2_peak_212.5s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip01_f3_payoff_224.5s.jpg"
+      ],
+      "baseline_qwen_only": "N3on's rant got Nevaeh.",
+      "gemma_visual_analysis": {
+        "visual_event": "A man in a black hoodie with a Chrome Hearts design is sitting in a car. He is wearing glasses and has light blonde hair. The background is dark and blurry.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "gemma_elapsed_s": 28.379,
+      "vision_grounded_hook": "N3on's rant got real 😂",
+      "validation": "ok"
+    },
+    {
+      "clip": 2,
+      "start": 251.1,
+      "end": 279.6,
+      "duration": 28.5,
+      "category": "shocking",
+      "transcript": "High-volume scream or sudden reaction peak!",
+      "speaker_turns": [
+        "[233.8s|setup|UNKNOWN] Quality Finder?!",
+        "[235.2s|setup|UNKNOWN] Yo, not N3on, I'm about to ban you out of my server.",
+        "[237.9s|setup|UNKNOWN] You get me 30 views a month, why the fuck are you even in my server?",
+        "[245.7s|setup|UNKNOWN] He suckin' my dick and I don't even know her."
+      ],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip02_f1_setup_253.1s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip02_f2_peak_262.5s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip02_f3_payoff_274.5s.jpg"
+      ],
+      "baseline_qwen_only": "N3on got screamed at.",
+      "gemma_visual_analysis": {
+        "visual_event": "A young man wearing a black hoodie with a large graphic is sitting in a car. The background is dark.",
+        "facecam_reactions": "silent",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "gemma_elapsed_s": 2.714,
+      "vision_grounded_hook": "N3on got a shocker 🔥",
+      "validation": "ok"
+    },
+    {
+      "clip": 3,
+      "start": 366.1,
+      "end": 394.6,
+      "duration": 28.5,
+      "category": "exciting",
+      "transcript": "High-volume scream or sudden reaction peak!",
+      "speaker_turns": [],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip03_f1_setup_368.1s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip03_f2_peak_377.5s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip03_f3_payoff_389.5s.jpg"
+      ],
+      "baseline_qwen_only": "Nevaeh's high-volume scream.",
+      "gemma_visual_analysis": {
+        "visual_event": "A person in a car is wearing a black hoodie with a chrome logo and glasses. The person is holding a phone.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "low"
+      },
+      "gemma_elapsed_s": 2.738,
+      "vision_grounded_hook": "N3on's reactions got loud 😭",
+      "validation": "ok"
+    },
+    {
+      "clip": 4,
+      "start": 852.78,
+      "end": 876.95,
+      "duration": 24.2,
+      "category": "exciting",
+      "transcript": "I can't use it right now? You smell good already. Oh, thank you. OK. Yes, got to keep the mouth. No, that's for your tongue. Oh, tongue scraper? Yeah, there's another tongue scraper in there too. Oh my, clean towels for your face. I need these. Oh my God, they're so good. I need these. And then we got...",
+      "speaker_turns": [
+        "[846.0s|setup|SPK_0] You got me hella",
+        "[848.8s|setup|UNKNOWN] - Just saying, you know.",
+        "[851.5s|setup|UNKNOWN] No, no, no, no.",
+        "[852.8s|clip|SPK_0] I can't use it right now?",
+        "[853.9s|clip|SPK_0] You smell good already.",
+        "[855.3s|clip|UNKNOWN] Oh, thank you.",
+        "[856.1s|clip|UNKNOWN] OK.",
+        "[857.9s|clip|UNKNOWN] Some mouthwash.",
+        "[859.8s|clip|UNKNOWN] Yes, got to keep the mouth.",
+        "[862.3s|clip|SPK_0] Some contacts remover?",
+        "[864.8s|clip|UNKNOWN] No, that's for your tongue.",
+        "[866.0s|clip|SPK_0] Oh, tongue scraper?"
+      ],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip04_f1_setup_854.8s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip04_f2_peak_864.4s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip04_f3_payoff_872.6s.jpg"
+      ],
+      "baseline_qwen_only": "N3on's item made Nevaeh react.",
+      "gemma_visual_analysis": {
+        "visual_event": "Two people are standing near a table with fruit and papers. One person is wearing a colorful hoodie and pointing at something while the other is looking at it. The background shows a room with plants and a television.",
+        "facecam_reactions": "Nevaeh is smiling and looking at the person in the hoodie. The person in the hoodie is looking at Nevaeh with a neutral expression.",
+        "visual_actor": "unknown",
+        "visual_reactor": "Nevaeh",
+        "interaction_type": "reacted_to",
+        "confidence": "high"
+      },
+      "gemma_elapsed_s": 3.689,
+      "vision_grounded_hook": "N3on did that to Nevaeh ❤️",
+      "validation": "ok"
+    },
+    {
+      "clip": 5,
+      "start": 136.1,
+      "end": 164.6,
+      "duration": 28.5,
+      "category": "shocking",
+      "transcript": "High-volume scream or sudden reaction peak!",
+      "speaker_turns": [],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip05_f1_setup_138.1s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip05_f2_peak_147.5s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip05_f3_payoff_159.5s.jpg"
+      ],
+      "baseline_qwen_only": "N3on did that scream 😭",
+      "gemma_visual_analysis": {
+        "visual_event": "A man in a black hoodie with a Chrome Hearts design is looking at a smartphone.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "gemma_elapsed_s": 2.607,
+      "vision_grounded_hook": "N3on's sudden scream 😭",
+      "validation": "ok"
+    },
+    {
+      "clip": 6,
+      "start": 1786.75,
+      "end": 1817.5,
+      "duration": 30.8,
+      "category": "shocking",
+      "transcript": "Who's that? Oh, uh, she sings a Christmas song. Oh my god, how disre-",
+      "speaker_turns": [
+        "[1796.2s|clip|UNKNOWN] Who's that?",
+        "[1796.9s|clip|SPK_1] Oh, uh, she sings a Christmas song.",
+        "[1798.7s|clip|UNKNOWN] Oh my god, how disre-"
+      ],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip06_f1_setup_1788.8s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip06_f2_peak_1801.5s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip06_f3_payoff_1812.0s.jpg"
+      ],
+      "baseline_qwen_only": "Nevaeh's Christmas shock.",
+      "gemma_visual_analysis": {
+        "visual_event": "Two people are in a car, wearing matching outfits. The man is smiling and the woman is gesturing with her hand.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "gemma_elapsed_s": 2.705,
+      "vision_grounded_hook": "N3on caught Nevaeh off guard 🥀",
+      "validation": "unverified_directional_claim"
+    },
+    {
+      "clip": 7,
+      "start": 1090.8,
+      "end": 1110.46,
+      "duration": 19.7,
+      "category": "emotional",
+      "transcript": "and then boom you got the eyes come on we gotta go okay i'm sorry all right i'm gonna put this in the back let's go chat oh my god i'm spoiled yes i feel like a spoiled brat you need to go ahead and we're gonna start working out soon so yeah that's you guys will see that on the stream because my fat ass gonna work out too no i'm fat look no my face is dead as hell come on with your skinny ass come on i'm not skinny come on oh wait 135",
+      "speaker_turns": [
+        "[1083.8s|setup|UNKNOWN] Got the...",
+        "[1084.4s|setup|UNKNOWN] That's beautiful.",
+        "[1085.1s|setup|UNKNOWN] Yep.",
+        "[1085.9s|clip|SPK_0] and your color my favorite color did i tell you that yeah the school",
+        "[1090.8s|clip|SPK_0] and then boom you got the eyes come on we gotta go okay i'm sorry all right i'm gonna put this in the back",
+        "[1094.8s|clip|SPK_0] let's go chat oh my god i'm spoiled yes i feel like a spoiled brat you",
+        "[1098.9s|clip|SPK_0] need to go ahead and we're gonna start working out soon so yeah that's you guys will see that",
+        "[1102.9s|clip|SPK_0] on the stream because my fat ass gonna work out too no i'm fat look no my face is dead",
+        "[1106.9s|clip|SPK_0] as hell come on with your skinny ass come on i'm not skinny come on oh wait 135"
+      ],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip07_f1_setup_1092.8s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip07_f2_peak_1100.2s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip07_f3_payoff_1106.9s.jpg"
+      ],
+      "baseline_qwen_only": "N3on's confession made Nevaeh blush.",
+      "gemma_visual_analysis": {
+        "visual_event": "Two people are standing in a room with balloons. One person is holding a gift bag and presenting it to the other person, who is holding a white gift.",
+        "facecam_reactions": "unknown",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "solo",
+        "confidence": "high"
+      },
+      "gemma_elapsed_s": 3.013,
+      "vision_grounded_hook": "N3on's confession made Nevaeh blush ❤️",
+      "validation": "ok"
+    },
+    {
+      "clip": 8,
+      "start": 3409.31,
+      "end": 3428.88,
+      "duration": 19.6,
+      "category": "shocking",
+      "transcript": "They're going to put their face all in your nose. In my armpit? Yes, their nose all in there. This is about to be Okay, this is a warning. People tend to fart in this position.",
+      "speaker_turns": [
+        "[3403.2s|setup|UNKNOWN] got bread.",
+        "[3403.2s|setup|UNKNOWN] I got you a little cute toilet tree and I feel the nicest thing.",
+        "[3407.3s|setup|SPK_0] You got me the deodorant that I've needed.",
+        "[3409.3s|clip|UNKNOWN] Oh my God, you're going to love that.",
+        "[3410.4s|clip|SPK_0] Oh my God.",
+        "[3411.6s|clip|SPK_0] The girls are going to love you.",
+        "[3413.5s|clip|SPK_0] They're going to put their face all in your nose.",
+        "[3415.7s|clip|UNKNOWN] In my armpit?",
+        "[3416.0s|clip|SPK_0] Yes, their nose all in there.",
+        "[3417.8s|clip|SPK_0] This is about to be",
+        "[3420.1s|clip|UNKNOWN] so...",
+        "[3421.6s|clip|UNKNOWN] Okay,"
+      ],
+      "sampled_frames": [
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip08_f1_setup_3411.3s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip08_f2_peak_3418.7s.jpg",
+        "C:\\Users\\NIRAJ SOLANKI\\.gemini\\antigravity\\brain\\7bbba38a-acd8-4203-bce7-b4f80a38a8fc\\scratch\\visual_benchmark\\frames\\clip08_f3_payoff_3425.4s.jpg"
+      ],
+      "baseline_qwen_only": "N3on got the toilet tree, N3on got the hype 🔥",
+      "gemma_visual_analysis": {
+        "visual_event": "Three people are gathered outdoors at night. One man in a white shirt and a Chrome Hearts hoodie is presenting a gift to another man who is kneeling. A third man is standing nearby.",
+        "facecam_reactions": "The man in the Chrome Hearts hoodie is smiling. The kneeling man is looking at the gift with a surprised expression. The third man is looking at the scene.",
+        "visual_actor": "unknown",
+        "visual_reactor": "unknown",
+        "interaction_type": "reacted_to",
+        "confidence": "high"
+      },
+      "gemma_elapsed_s": 3.609,
+      "vision_grounded_hook": "N3on gifted Nevaeh, who was surprised 💀",
+      "validation": "ok"
+    }
+  ]
+}
