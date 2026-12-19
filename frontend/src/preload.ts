@@ -28,4 +28,8 @@ contextBridge.exposeInMainWorld('velocityDesktop', {
   }> => ipcRenderer.invoke('app:install-update'),
   notifyJobDone: (title: string, body: string): Promise<boolean> =>
     ipcRenderer.invoke('notify:job-done', { title, body }),
+  readClipboardText: (): Promise<string> =>
+    ipcRenderer.invoke('clipboard:read-text'),
+  writeClipboardText: (text: string): Promise<boolean> =>
+    ipcRenderer.invoke('clipboard:write-text', text),
 });

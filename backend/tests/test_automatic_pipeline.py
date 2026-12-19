@@ -1677,7 +1677,7 @@ class TestAutomaticPipeline(unittest.TestCase):
             self.assertEqual(hooks[2], "Nobody expected that crash 😭")
             self.assertEqual(hooks[3], "Chat lost it right here 💀")
 
-            # Verify downloader chooses full 1080p upfront when target_count >= 10 on <=90m VOD
+            # Verify downloader still chooses lightweight audio-first scan (never full 1080p upfront) even for 30 clips on <=90m VOD
             src_mp4 = str(tmp_path / "vod40m.mp4")
             subprocess.run(
                 [
@@ -1724,7 +1724,7 @@ class TestAutomaticPipeline(unittest.TestCase):
             with patch("backend.services.downloader.yt_dlp.YoutubeDL", FakeBatchYDL):
                 out_path = dl.download(job_30)
             self.assertTrue(os.path.isfile(out_path))
-            self.assertNotIn("bestaudio/best", seen_formats)
+            self.assertIn("bestaudio/best", seen_formats)
 
     def test_19_background_fill_hook_above_and_subs_below_middle_video(self):
         """Verify background_fill (50/50 Split OFF) places hook above middle video and subtitles below it."""
@@ -2101,6 +2101,732 @@ class TestAutomaticPipeline(unittest.TestCase):
             self.assertFalse(hooks_local[0].isupper())
             self.assertEqual(batch_moments[0].interaction_summary, "actor=N3on, reactor=Nevaeh")
             self.assertEqual(hooks_local[1], "Nobody was expecting that 💀")
+
+    def test_22_unique_hooks_streamer_fallback_and_avoid_repeats(self):
+        """Ensure identical batch hooks are deduplicated and offline fallbacks stay unique & streamer-grounded."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            assembler = ClipAssembler(output_dir=str(tmp_path / "out"), temp_dir=str(tmp_path / "tmp"))
+            moments = [
+                Moment(
+                    start_time=float(i * 25),
+                    end_time=float(i * 25 + 18),
+                    score=0.9 - i * 0.05,
+                    category="reaction",
+                    description="Big reaction",
+                    transcript_segment="Bro what just happened right there",
+                )
+                for i in range(4)
+            ]
+
+            class FakeHTTPResp:
+                def __init__(self, body: dict):
+                    self._data = json.dumps(body).encode("utf-8")
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def read(self):
+                    return self._data
+
+            single_prompts = []
+
+            def fake_dup_ollama(req, timeout=60):
+                prompt = json.loads(req.data.decode("utf-8")).get("prompt", "")
+                if '"hooks": [' in prompt:
+                    return FakeHTTPResp({
+                        "response": json.dumps({
+                            "hooks": [
+                                {"id": 1, "actor": "N3on", "reactor": "Nevaeh", "hook": "N3on caught Nevaeh off guard 💀"},
+                                {"id": 2, "actor": "N3on", "reactor": "Nevaeh", "hook": "N3on caught Nevaeh off guard 💀"},
+                                {"id": 3, "actor": "N3on", "reactor": "Nevaeh", "hook": "N3on caught Nevaeh off guard 💀"},
+                                {"id": 4, "actor": "N3on", "reactor": "Nevaeh", "hook": "Nevaeh's reaction to N3on 😭"},
+                            ]
+                        })
+                    })
+                single_prompts.append(prompt)
+                idx_reply = len(single_prompts)
+                if idx_reply == 1:
+                    return FakeHTTPResp({"response": "N3on did that to Nevaeh 😂"})
+                return FakeHTTPResp({"response": "Nevaeh couldn't believe N3on 😭"})
+
+            with patch("urllib.request.urlopen", side_effect=fake_dup_ollama):
+                deduped = assembler._generate_hooks_for_moments(
+                    moments,
+                    enable_hook_banner=True,
+                    enable_emojis=True,
+                    streamer_name="N3on",
+                    video_title="N3on x Nevaeh Stream",
+                    clip_cohosts=[["Nevaeh"]] * 4,
+                )
+            self.assertEqual(len(deduped), 4)
+            norm_deduped = [ClipAssembler._hook_similarity_key(h) for h in deduped]
+            self.assertEqual(len(set(norm_deduped)), 4)
+            self.assertTrue(all("n3on" in h.lower() or "nevaeh" in h.lower() for h in deduped))
+            self.assertTrue(any("ALREADY USED HOOKS" in p for p in single_prompts))
+
+            # Offline Ollama (WinError 10061) fallback: all 4 clips stay unique and mention N3on
+            def fake_down(req, timeout=60):
+                raise ConnectionRefusedError("[WinError 10061] target machine actively refused it")
+
+            with patch("urllib.request.urlopen", side_effect=fake_down):
+                offline_hooks = assembler._generate_hooks_for_moments(
+                    moments,
+                    enable_hook_banner=True,
+                    enable_emojis=True,
+                    streamer_name="N3on",
+                    video_title="N3on x Nevaeh Stream",
+                    clip_cohosts=[["Nevaeh"]] * 4,
+                )
+            self.assertEqual(len(offline_hooks), 4)
+            norm_offline = [ClipAssembler._hook_similarity_key(h) for h in offline_hooks]
+            self.assertEqual(len(set(norm_offline)), 4)
+            self.assertTrue(all("n3on" in h.lower() for h in offline_hooks))
+            self.assertFalse(any("Watch this gaming moment" in h for h in offline_hooks))
+
+            # Vague blank templates ("N3on did this 😭", "N3on lost it here 😂", "N3on screamed 💀") trigger specific retry
+            self.assertTrue(ClipAssembler._is_vague_filler_hook("N3on did this 😭"))
+            self.assertTrue(ClipAssembler._is_vague_filler_hook("N3on lost it here 😂"))
+            self.assertTrue(ClipAssembler._is_vague_filler_hook("N3on screamed 💀"))
+            self.assertFalse(ClipAssembler._is_vague_filler_hook("N3on discovers pay to win 💀"))
+
+            vague_moments = [
+                Moment(start_time=0.0, end_time=15.0, score=0.9, category="funny", description="Pay to win discovery", transcript_segment="Wait I can pay to win right now"),
+                Moment(start_time=20.0, end_time=35.0, score=0.85, category="shocking", description="Airplane jump", transcript_segment="Can't believe I jumped out of that airplane and survived"),
+            ]
+            vague_retries = []
+
+            def fake_vague_then_specific(req, timeout=60):
+                prompt = json.loads(req.data.decode("utf-8")).get("prompt", "")
+                if '"hooks": [' in prompt:
+                    return FakeHTTPResp({
+                        "response": json.dumps({
+                            "hooks": [
+                                {"id": 1, "actor": "N3on", "reactor": "unknown", "hook": "N3on did this 😭"},
+                                {"id": 2, "actor": "N3on", "reactor": "unknown", "hook": "N3on screamed 💀"},
+                            ]
+                        })
+                    })
+                vague_retries.append(prompt)
+                if len(vague_retries) == 1:
+                    return FakeHTTPResp({"response": "N3on finds out he can pay to win 💀"})
+                return FakeHTTPResp({"response": "N3on survived jumping from a plane 😭"})
+
+            with patch("urllib.request.urlopen", side_effect=fake_vague_then_specific):
+                specific_hooks = assembler._generate_hooks_for_moments(
+                    vague_moments,
+                    enable_hook_banner=True,
+                    enable_emojis=True,
+                    streamer_name="N3on",
+                )
+            self.assertEqual(specific_hooks[0], "N3on finds out he can pay to win 💀")
+            self.assertEqual(specific_hooks[1], "N3on survived jumping from a plane 😭")
+            self.assertTrue(any("TOO VAGUE" in p for p in vague_retries))
+
+    def test_23_stage1_heatmap_dialogue_arcs_and_banter_signals(self):
+        """Verify Stage 1 MomentDetector upgrades: yt-dlp heatmap, speaker banter, shock pause, and overlapping dialogue windows."""
+        from backend.services.downloader import VideoDownloader
+        from backend.services.media_cache import MediaCache
+        from backend.services.moment_detector import MomentDetector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache = MediaCache(cache_dir=str(tmp_path / "cache"))
+            dl = VideoDownloader(cache=cache)
+            dl._save_online_metadata(
+                "yt_hm_demo",
+                "https://www.youtube.com/watch?v=hm_demo",
+                {
+                    "title": "N3on x Nevaeh Stream",
+                    "uploader": "N3on",
+                    "heatmap": [
+                        {"start_time": 10.0, "end_time": 20.0, "value": 0.2},
+                        {"start_time": 95.0, "end_time": 110.0, "value": 0.91},
+                    ],
+                },
+            )
+            saved_meta = cache.load_meta("yt_hm_demo")
+            self.assertTrue(saved_meta.get("heatmap"))
+            self.assertEqual(len(saved_meta["heatmap"]), 1)
+            self.assertAlmostEqual(saved_meta["heatmap"][0]["start"], 95.0)
+
+            md = MomentDetector()
+            md._ollama_unavailable = True  # Test deterministic Stage 1 candidate signals offline
+            cfg = ClipConfig(min_duration=15, max_duration=35, target_count=5)
+            # Build normal-tone dialogue with zero trigger keywords, plus speaker banter, shock pause, and heatmap spike
+            transcript = [
+                {"start": 10.0, "end": 15.0, "text": "So I walked into the store with my card ready for dinner.", "speaker_id": "SPK_0"},
+                {"start": 15.5, "end": 20.0, "text": "Wait you told the cashier it was my birthday?", "speaker_id": "SPK_1"},
+                {"start": 24.0, "end": 29.0, "text": "Yes and they started clapping right at our table.", "speaker_id": "SPK_0"},
+                {"start": 30.0, "end": 35.0, "text": "Nobody could stop staring at the entire booth.", "speaker_id": "SPK_1"},
+                {"start": 36.0, "end": 41.0, "text": "Then the manager came out holding a huge bowl.", "speaker_id": "SPK_0"},
+                {"start": 42.0, "end": 47.0, "text": "We still talk about that night every single week.", "speaker_id": "SPK_1"},
+                {"start": 96.0, "end": 104.0, "text": "Okay check out what happens on the bridge right here.", "speaker_id": "SPK_0"},
+            ]
+            cands = md._find_candidates(
+                transcript,
+                {"duration": 130.0},
+                cfg,
+                heatmap=saved_meta["heatmap"],
+            )
+            all_reasons = [r for c in cands for r in c.get("reasons", [])]
+            self.assertIn("viewer_heatmap", all_reasons)
+            self.assertIn("speaker_banter", all_reasons)
+            self.assertIn("shock_pause", all_reasons)
+            self.assertTrue(
+                any("dialogue_arc" in c.get("reasons", []) or "speaker_banter" in c.get("reasons", []) for c in cands)
+            )
+
+    def test_24_transcribe_only_and_txt_moments_import(self):
+        """Verify transcribe_only skips MomentDetector, parses VIDEO/Timestamp/Caption TXT verbatim, and keeps subtitles separate."""
+        import asyncio
+        from unittest.mock import patch
+        from backend.main import get_job_transcript, jobs, jobs_lock, parse_job_moments_txt, ParseMomentsTxtPayload
+
+        raw_txt = (
+            "VIDEO 1\n"
+            "Timestamp: 00:02 - 00:09\n"
+            "Caption: N3ON tells Nevaeh something unexpected.\n\n"
+            "VIDEO 2\n"
+            "Timestamp: 00:10 - 00:17\n"
+            "Caption: N3ON surprises Nevaeh with a special gift.\n\n"
+            "VIDEO 3\n"
+            "Timestamp: 00:15 - 00:10\n"
+            "Caption: Invalid range should warn.\n"
+        )
+        sample_tr = [
+            {"start": 2.2, "end": 5.0, "text": "Wait listen to what happened", "speaker_id": "SPK_0"},
+            {"start": 10.5, "end": 16.5, "text": "Open this bag right now", "speaker_id": "SPK_1"},
+        ]
+        parsed, errors = ClipAssembler.parse_moments_txt(raw_txt, transcript=sample_tr, video_duration=30.0)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("End time", errors[0])
+        self.assertAlmostEqual(parsed[0].start_time, 2.0)
+        self.assertAlmostEqual(parsed[0].end_time, 9.0)
+        self.assertEqual(parsed[0].hook_text, "N3ON tells Nevaeh something unexpected.")
+        self.assertEqual(parsed[1].hook_text, "N3ON surprises Nevaeh with a special gift.")
+        self.assertIn("Wait listen to what happened", parsed[0].transcript_segment)
+        self.assertNotIn("N3ON tells Nevaeh", parsed[0].transcript_segment)
+
+        # Formatted transcript output includes requested clip count + ChatGPT instructions
+        formatted = ClipAssembler.format_transcript_txt(
+            sample_tr,
+            source_label="demo.mp4",
+            target_count=7,
+            min_duration=20,
+            max_duration=45,
+        )
+        self.assertIn("Requested Videos to Export: 7", formatted)
+        self.assertIn("Target Clip Duration: 20s - 45s each", formatted)
+        self.assertIn("EXACTLY 7 entries", formatted)
+        self.assertIn("Timestamp: MM:SS - MM:SS", formatted)
+        self.assertIn("[00:02 - 00:05] [SPK_0] Wait listen to what happened", formatted)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sample_vod = str(tmp_path / "n3on_nevaeh_demo.mp4")
+            subprocess.run(
+                [
+                    FFMPEG, "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=30:d=18",
+                    "-f", "lavfi", "-t", "18", "-i", "anullsrc=r=48000:cl=stereo",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", sample_vod,
+                ],
+                check=True,
+                capture_output=True,
+            )
+            assembler = ClipAssembler(output_dir=str(tmp_path / "out"), temp_dir=str(tmp_path / "tmp"))
+            job = ClipJob(
+                id="txtmode1",
+                source_video_path=sample_vod,
+                input=VideoInput(
+                    source_type=VideoSourceType.LOCAL,
+                    file_path=sample_vod,
+                    clip_config=ClipConfig(
+                        target_count=7,
+                        min_duration=20,
+                        max_duration=45,
+                        transcribe_only=True,
+                        enable_hook_banner=True,
+                        enable_subtitles=True,
+                    ),
+                ),
+            )
+            with patch.object(assembler.transcriber, "transcribe_long_audio", return_value=sample_tr), \
+                 patch.object(assembler.transcriber, "unload"), \
+                 patch("backend.services.moment_detector.MomentDetector.detect_moments", side_effect=AssertionError("MomentDetector must not run in transcribe_only")):
+                segs = assembler.prepare_transcript_only(job)
+            self.assertEqual(len(segs), 2)
+            self.assertEqual(job.moments, [])
+
+            # Verify FastAPI transcript & TXT parse routes and render_approved_moments preserving exact caption & bounds
+            with jobs_lock:
+                jobs[job.id] = job
+            try:
+                tr_resp = asyncio.run(get_job_transcript(job.id))
+                self.assertEqual(tr_resp["segment_count"], 2)
+                self.assertEqual(tr_resp["target_count"], 7)
+                self.assertIn("Requested Videos to Export: 7", tr_resp["text"])
+                self.assertIn("Wait listen to what happened", tr_resp["text"])
+                parse_resp = asyncio.run(parse_job_moments_txt(job.id, ParseMomentsTxtPayload(raw_text=raw_txt)))
+                self.assertEqual(parse_resp["count"], 2)
+                self.assertEqual(parse_resp["moments"][0]["hook_text"], "N3ON tells Nevaeh something unexpected.")
+            finally:
+                with jobs_lock:
+                    jobs.pop(job.id, None)
+
+            job.moments = parsed
+            with patch.object(assembler, "_generate_hooks_for_moments", side_effect=AssertionError("Hook LLM must not rewrite provided TXT captions")):
+                rendered_paths = assembler.render_approved_moments(job)
+            self.assertEqual(len(rendered_paths), 2)
+            for p in rendered_paths:
+                self.assertTrue(os.path.isfile(p))
+
+    def test_25_cached_facecam_reused_for_lowres_scan_custom_gameplay(self):
+        """Ensure custom split_50 checks cached 1080p facecam against detect_video_info and falls back to FacecamDetector if skipped."""
+        from unittest.mock import patch
+        from backend.services.media_cache import MediaCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            scan_mp4 = str(tmp_path / "kick_scan.mp4")
+            hd_clip = str(tmp_path / "kick_hd.mp4")
+            gp_clip = str(tmp_path / "gp.mp4")
+            Path(scan_mp4).write_bytes(b"scan")
+            Path(hd_clip).write_bytes(b"hd")
+            Path(gp_clip).write_bytes(b"gp")
+
+            assembler = ClipAssembler(
+                output_dir=str(tmp_path / "out"),
+                temp_dir=str(tmp_path / "tmp"),
+                cache=MediaCache(cache_dir=tmp_path / "cache"),
+            )
+            src_key = "url_scan_test_25"
+            assembler.cache.update_meta(src_key, facecam={"x": 1377, "y": 769, "w": 530, "h": 298}, facecam_v=2)
+
+            job = ClipJob(
+                id="kickfc25",
+                source_video_path=scan_mp4,
+                video_duration=100.0,
+                moments=[
+                    Moment(
+                        id="m1",
+                        start_time=10.0,
+                        end_time=35.0,
+                        score=1.0,
+                        category="custom",
+                        description="test",
+                        transcript_segment="test speech",
+                        hook_text="LosPollos reacts",
+                    )
+                ],
+                input=VideoInput(
+                    source_type=VideoSourceType.KICK,
+                    url="https://kick.com/lospollostv/videos/test-25",
+                    clip_config=ClipConfig(
+                        layout_mode=LayoutMode.SPLIT_50,
+                        enable_facecam=True,
+                        enable_custom_gameplay=True,
+                        kick_full_frame_streamer=False,
+                        gameplay_paths=[gp_clip],
+                    ),
+                ),
+            )
+
+            captured_fc = []
+
+            def fake_probe(path):
+                if path == hd_clip:
+                    return {"width": 1920, "height": 1080, "duration": 29.0, "fps": 30.0}
+                if path == gp_clip:
+                    return {"width": 1920, "height": 1080, "duration": 60.0, "fps": 30.0}
+                return {"width": 284, "height": 160, "duration": 100.0, "fps": 30.0}
+
+            def fake_create(j, m, i, src, tr, **kwargs):
+                captured_fc.append(kwargs.get("facecam_crop"))
+                out_p = str(tmp_path / f"out_{i}.mp4")
+                Path(out_p).write_bytes(b"mp4")
+                return out_p
+
+            # Case 1: Cached 1080p facecam (530x298) must be reused despite 284x160 scan video_info
+            with patch.object(assembler, "_source_cache_key", return_value=src_key), \
+                 patch.object(assembler.video_processor, "probe_video", side_effect=fake_probe), \
+                 patch("backend.services.downloader.VideoDownloader.download_clip_section", return_value=hd_clip), \
+                 patch.object(assembler, "_create_single_clip", side_effect=fake_create), \
+                 patch("backend.services.facecam_detector.FacecamDetector.detect_for_clip", side_effect=lambda *a, **kw: a[3]):
+                assembler._render_moments(
+                    job,
+                    source_path=scan_mp4,
+                    transcript=[],
+                    video_info={"width": 284, "height": 160, "duration": 100.0},
+                    cached_meta=assembler.cache.load_meta(src_key),
+                    exact_bounds=True,
+                )
+            self.assertEqual(captured_fc, [{"x": 1377, "y": 769, "w": 530, "h": 298}])
+
+            # Case 2: Oversized cached facecam (even with facecam_v=2) falls through to FacecamDetector instead of None
+            captured_fc.clear()
+            assembler.cache.update_meta(src_key, facecam={"x": 0, "y": 0, "w": 1900, "h": 1000}, facecam_v=2)
+            det_ok = {"x": 50, "y": 40, "w": 360, "h": 270, "confidence": 0.92, "success": True}
+            with patch.object(assembler, "_source_cache_key", return_value=src_key), \
+                 patch.object(assembler.video_processor, "probe_video", side_effect=fake_probe), \
+                 patch("backend.services.downloader.VideoDownloader.download_clip_section", return_value=hd_clip), \
+                 patch.object(assembler, "_create_single_clip", side_effect=fake_create), \
+                 patch("backend.services.facecam_detector.FacecamDetector.detect_from_video", return_value=det_ok) as mock_det, \
+                 patch("backend.services.facecam_detector.FacecamDetector.detect_for_clip", side_effect=lambda *a, **kw: a[3]):
+                assembler._render_moments(
+                    job,
+                    source_path=scan_mp4,
+                    transcript=[],
+                    video_info={"width": 284, "height": 160, "duration": 100.0},
+                    cached_meta=assembler.cache.load_meta(src_key),
+                    exact_bounds=True,
+                )
+            mock_det.assert_called_once()
+            self.assertEqual(captured_fc, [{"x": 50, "y": 40, "w": 360, "h": 270}])
+
+            # Case 3: Legacy unversioned cached facecam (no facecam_v) in standard split_50 is ignored and re-detected
+            captured_fc.clear()
+            legacy_key = "url_legacy_test_25"
+            assembler.cache.update_meta(
+                legacy_key,
+                facecam={"x": 993, "y": 354, "w": 644, "h": 484},
+                facecam_embedding=[0.25] * 512,
+            )
+            std_job = job.model_copy(deep=True)
+            std_job.input.clip_config.enable_custom_gameplay = False
+            std_det = {
+                "x": 0, "y": 400, "w": 420, "h": 280,
+                "confidence": 0.97, "success": True,
+                "face_embedding": [0.5] * 512,
+            }
+            with patch.object(assembler, "_source_cache_key", return_value=legacy_key), \
+                 patch.object(assembler.video_processor, "probe_video", side_effect=fake_probe), \
+                 patch("backend.services.downloader.VideoDownloader.download_clip_section", return_value=hd_clip), \
+                 patch.object(assembler, "_create_single_clip", side_effect=fake_create), \
+                 patch("backend.services.facecam_detector.FacecamDetector.detect_from_video", return_value=std_det) as mock_std_det, \
+                 patch("backend.services.facecam_detector.FacecamDetector.detect_for_clip", side_effect=lambda *a, **kw: a[3]):
+                assembler._render_moments(
+                    std_job,
+                    source_path=scan_mp4,
+                    transcript=[],
+                    video_info={"width": 284, "height": 160, "duration": 100.0},
+                    cached_meta=assembler.cache.load_meta(legacy_key),
+                    exact_bounds=True,
+                )
+            mock_std_det.assert_called_once()
+            self.assertEqual(captured_fc, [{"x": 0, "y": 400, "w": 420, "h": 280}])
+            re_meta = assembler.cache.load_meta(legacy_key)
+            self.assertEqual(re_meta.get("facecam_v"), 2)
+            self.assertEqual(re_meta.get("facecam"), {"x": 0, "y": 400, "w": 420, "h": 280})
+
+    def test_26_multiface_react_identity_locked_split50(self):
+        """Verify corner PIP beats 2 big central faces and identity lock keeps main streamer on top 50% across screen changes."""
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+        from backend.services.media_cache import MediaCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            react_mp4 = str(tmp_path / "react_3people.mp4")
+            w, h = 960, 540
+            vw = cv2.VideoWriter(react_mp4, cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (w, h))
+            # Synthetic 3-person react frame:
+            # - Corner PIP inset on left (x=20..220, y=180..340) with sharp bright border
+            # - Two bigger non-bordered central scene faces around x=360 and x=620
+            corner_face = {"x": 85, "y": 215, "w": 46, "h": 54, "score": 0.62}
+            center_a = {"x": 340, "y": 140, "w": 115, "h": 135, "score": 0.93}
+            center_b = {"x": 570, "y": 135, "w": 120, "h": 140, "score": 0.91}
+            for _ in range(12):
+                fr = np.full((h, w, 3), 45, dtype=np.uint8)
+                # Bordered corner inset box
+                cv2.rectangle(fr, (20, 180), (220, 340), (18, 22, 28), -1)
+                cv2.rectangle(fr, (20, 180), (220, 340), (240, 240, 240), 2)
+                vw.write(fr)
+            vw.release()
+
+            det = FacecamDetector()
+            main_vec = np.zeros(512, dtype=np.float32)
+            main_vec[0] = 1.0
+            stranger_a = np.zeros(512, dtype=np.float32)
+            stranger_a[1] = 1.0
+            stranger_b = np.zeros(512, dtype=np.float32)
+            stranger_b[2] = 1.0
+
+            def fake_embed(frame, face_box):
+                cx = face_box["x"] + face_box["w"] * 0.5
+                if cx < 250:
+                    return main_vec
+                if cx < 500:
+                    return stranger_a
+                return stranger_b
+
+            # 1) Initial VOD detection picks the bordered corner inset over the 2 higher-score center faces
+            with patch.object(det.face_detector, "detect", return_value=[center_a, center_b, corner_face]), \
+                 patch.object(FacecamDetector, "extract_face_embedding", side_effect=fake_embed):
+                init_det = det.detect_from_video(react_mp4)
+            self.assertIsNotNone(init_det)
+            self.assertLess(init_det["x"] + init_det["w"] * 0.5, 250)
+            self.assertEqual(len(init_det["face_embedding"]), 512)
+            base_crop = {"x": init_det["x"], "y": init_det["y"], "w": init_det["w"], "h": init_det["h"]}
+
+            # 2) Screen with ONLY the 2 strangers must NOT hijack base_crop onto stranger faces
+            with patch.object(det.face_detector, "detect", return_value=[center_a, center_b]), \
+                 patch.object(FacecamDetector, "extract_face_embedding", side_effect=fake_embed):
+                held = det.detect_for_clip(
+                    react_mp4, 0.0, 1.0, base_crop, main_face_embedding=init_det["face_embedding"]
+                )
+            self.assertEqual(held, base_crop)
+
+            # 3) Main streamer moves to bottom-right (while 2 strangers remain in middle) -> follows ONLY main streamer
+            moved_main_mp4 = str(tmp_path / "moved_corner.mp4")
+            vw2 = cv2.VideoWriter(moved_main_mp4, cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (w, h))
+            moved_corner_face = {"x": 790, "y": 370, "w": 52, "h": 62, "score": 0.65}
+            for _ in range(10):
+                fr = np.full((h, w, 3), 45, dtype=np.uint8)
+                cv2.rectangle(fr, (720, 340), (940, 520), (18, 22, 28), -1)
+                cv2.rectangle(fr, (720, 340), (940, 520), (240, 240, 240), 2)
+                vw2.write(fr)
+            vw2.release()
+
+            def fake_embed_moved(frame, face_box):
+                cx = face_box["x"] + face_box["w"] * 0.5
+                return main_vec if cx > 700 else stranger_a
+
+            with patch.object(det.face_detector, "detect", return_value=[center_a, center_b, moved_corner_face]), \
+                 patch.object(FacecamDetector, "extract_face_embedding", side_effect=fake_embed_moved):
+                tracked = det.detect_for_clip(
+                    moved_main_mp4, 0.0, 1.0, base_crop, main_face_embedding=init_det["face_embedding"]
+                )
+            self.assertGreater(tracked["x"], 680)
+            self.assertGreater(tracked["y"], 300)
+
+            # 4) Standard 50/50 mode (enable_custom_gameplay=False) persists facecam_embedding and passes it to detect_for_clip
+            assembler = ClipAssembler(
+                output_dir=str(tmp_path / "out"),
+                temp_dir=str(tmp_path / "tmp"),
+                cache=MediaCache(cache_dir=tmp_path / "cache"),
+            )
+            src_key = "local_react_split50_26"
+            job = ClipJob(
+                id="split26",
+                source_video_path=react_mp4,
+                video_duration=1.2,
+                moments=[
+                    Moment(
+                        id="m1",
+                        start_time=0.0,
+                        end_time=1.0,
+                        score=1.0,
+                        category="custom",
+                        description="react test",
+                        transcript_segment="yo look at this",
+                        hook_text="Wait for his reaction",
+                    )
+                ],
+                input=VideoInput(
+                    source_type=VideoSourceType.LOCAL,
+                    file_path=react_mp4,
+                    clip_config=ClipConfig(
+                        layout_mode=LayoutMode.SPLIT_50,
+                        enable_facecam=True,
+                        enable_custom_gameplay=False,
+                    ),
+                ),
+            )
+            seen_emb_args = []
+
+            def fake_clip_det(v_p, ws, we, bc, **kw):
+                seen_emb_args.append(kw.get("main_face_embedding"))
+                return bc
+
+            def fake_create(j, m, i, src, tr, **kwargs):
+                out_p = str(tmp_path / f"split50_{i}.mp4")
+                Path(out_p).write_bytes(b"mp4")
+                return out_p
+
+            det_payload = {
+                "x": 20, "y": 180, "w": 200, "h": 160,
+                "confidence": 0.98, "success": True,
+                "face_embedding": init_det["face_embedding"],
+            }
+            with patch.object(assembler, "_source_cache_key", return_value=src_key), \
+                 patch.object(assembler.video_processor, "probe_video", return_value={"width": w, "height": h, "duration": 1.2, "fps": 10.0}), \
+                 patch("backend.services.facecam_detector.FacecamDetector.detect_from_video", return_value=det_payload), \
+                 patch("backend.services.facecam_detector.FacecamDetector.detect_for_clip", side_effect=fake_clip_det), \
+                 patch.object(assembler, "_create_single_clip", side_effect=fake_create):
+                assembler._render_moments(
+                    job,
+                    source_path=react_mp4,
+                    transcript=[],
+                    video_info={"width": w, "height": h, "duration": 1.2, "fps": 10.0},
+                    cached_meta={},
+                    exact_bounds=True,
+                )
+            saved_meta = assembler.cache.load_meta(src_key)
+            self.assertEqual(saved_meta.get("facecam"), {"x": 20, "y": 180, "w": 200, "h": 160})
+            self.assertEqual(len(saved_meta.get("facecam_embedding") or []), 512)
+            self.assertEqual(seen_emb_args, [init_det["face_embedding"]])
+
+    def test_27_live_progress_telemetry_speed_and_render_stats(self):
+        from unittest.mock import patch
+        from backend.services.downloader import VideoDownloader
+        from backend.services.media_cache import MediaCache
+        from backend.models.schemas import JobStatus
+        import backend.main as backend_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 1) Downloader progress hook emits real speed/bytes for 4-arg callbacks and stays safe for 3-arg
+            dl = VideoDownloader(output_dir=str(tmp_path / "dl"))
+            four_events = []
+            hook4 = dl._make_progress_hook(
+                "1080p VOD",
+                lambda p, s, m, t=None: four_events.append((p, s, m, t)),
+            )
+            hook4({
+                "status": "downloading",
+                "downloaded_bytes": 12 * 1024 * 1024,
+                "total_bytes": 48 * 1024 * 1024,
+                "speed": 6.5 * 1024 * 1024,
+                "eta": 5,
+                "fragment_index": 3,
+                "fragment_count": 12,
+            })
+            self.assertEqual(len(four_events), 1)
+            _, st, msg, tel = four_events[0]
+            self.assertEqual(st, "downloading")
+            self.assertIn("MB/s", msg)
+            self.assertAlmostEqual(tel["speed_bps"], 6.5 * 1024 * 1024, places=1)
+            self.assertEqual(tel["downloaded_bytes"], 12 * 1024 * 1024)
+            self.assertEqual(tel["total_bytes"], 48 * 1024 * 1024)
+            self.assertEqual(tel["dl_eta_sec"], 5)
+
+            three_events = []
+            hook3 = dl._make_progress_hook(
+                "1080p VOD",
+                lambda p, s, m: three_events.append((p, s, m)),
+            )
+            hook3({
+                "status": "downloading",
+                "downloaded_bytes": 4 * 1024 * 1024,
+                "total_bytes": 16 * 1024 * 1024,
+                "speed": 2.0 * 1024 * 1024,
+            })
+            self.assertEqual(len(three_events), 1)
+
+            # 2) main.update_progress merges telemetry, deduplicates noisy MB ticks, maps fetching_sections, and resets stale speed
+            job_id = "tel27"
+            job = ClipJob(
+                id=job_id,
+                input=VideoInput(
+                    source_type=VideoSourceType.LOCAL,
+                    file_path="dummy.mp4",
+                    clip_config=ClipConfig(),
+                ),
+            )
+            backend_main.jobs[job_id] = job
+            try:
+                backend_main.update_progress(
+                    job_id,
+                    0.73,
+                    "fetching_sections",
+                    "Downloading 1080p clips (0/2)",
+                    telemetry={"speed_bps": 5_000_000.0, "sections_total": 2, "sections_done": 0, "active_downloads": 2},
+                )
+                self.assertEqual(job.status, JobStatus.ASSEMBLING_CLIPS)
+                backend_main.update_progress(
+                    job_id,
+                    0.75,
+                    "fetching_sections",
+                    "12.0 MB fetched @ 5.0 MB/s (1/2)",
+                    telemetry={"speed_bps": 5_242_880.0, "sections_done": 1},
+                )
+                # Noisy byte tick on same step should not bloat activity_log
+                self.assertEqual(len(job.telemetry.get("activity_log", [])), 1)
+                self.assertEqual(job.telemetry["sections_total"], 2)
+                self.assertEqual(job.telemetry["sections_done"], 1)
+
+                backend_main.update_progress(
+                    job_id,
+                    0.82,
+                    "assembling",
+                    "Rendered clip 1/2",
+                    telemetry={"clips_done": 1, "clips_total": 2, "encoder": "nvenc"},
+                )
+                self.assertEqual(job.telemetry["speed_bps"], 0.0)
+                self.assertEqual(job.telemetry["active_downloads"], 0)
+                self.assertEqual(len(job.telemetry.get("activity_log", [])), 2)
+            finally:
+                backend_main.jobs.pop(job_id, None)
+
+            # 3) ClipAssembler._render_moments emits render telemetry and honors 3-arg & 4-arg callbacks
+            assembler = ClipAssembler(
+                output_dir=str(tmp_path / "out"),
+                temp_dir=str(tmp_path / "tmp"),
+                cache=MediaCache(cache_dir=tmp_path / "cache"),
+            )
+            src_mp4 = str(tmp_path / "src.mp4")
+            Path(src_mp4).write_bytes(b"mp4")
+            r_job = ClipJob(
+                id="ren27",
+                source_video_path=src_mp4,
+                video_duration=20.0,
+                moments=[
+                    Moment(
+                        id="m1",
+                        start_time=1.0,
+                        end_time=6.0,
+                        score=0.9,
+                        category="custom",
+                        description="d",
+                        transcript_segment="line",
+                        hook_text="hook",
+                    )
+                ],
+                input=VideoInput(
+                    source_type=VideoSourceType.LOCAL,
+                    file_path=src_mp4,
+                    clip_config=ClipConfig(layout_mode=LayoutMode.SPLIT_50, enable_facecam=False),
+                ),
+            )
+
+            def fake_create(j, m, i, src, tr, **kwargs):
+                out_p = str(tmp_path / f"ren_{i}.mp4")
+                Path(out_p).write_bytes(b"clip")
+                return out_p
+
+            render_tels = []
+            three_arg_only = []
+            with patch.object(assembler, "_source_cache_key", return_value="local_tel27"), \
+                 patch.object(assembler.video_processor, "probe_video", return_value={"width": 1920, "height": 1080, "duration": 20.0, "fps": 30.0}), \
+                 patch.object(assembler, "_create_single_clip", side_effect=fake_create):
+                assembler._render_moments(
+                    r_job,
+                    source_path=src_mp4,
+                    transcript=[],
+                    video_info={"width": 1920, "height": 1080, "duration": 20.0, "fps": 30.0},
+                    cached_meta={},
+                    progress_callback=lambda p, s, m, t=None: render_tels.append((s, t)),
+                    exact_bounds=True,
+                )
+                assembler._render_moments(
+                    r_job,
+                    source_path=src_mp4,
+                    transcript=[],
+                    video_info={"width": 1920, "height": 1080, "duration": 20.0, "fps": 30.0},
+                    cached_meta={},
+                    progress_callback=lambda p, s, m: three_arg_only.append((p, s, m)),
+                    exact_bounds=True,
+                )
+
+            tels = [t for _, t in render_tels if isinstance(t, dict)]
+            self.assertTrue(any(t.get("clips_done") == 1 and t.get("clips_total") == 1 for t in tels))
+            self.assertTrue(any(t.get("resolution") == "1080×1920" for t in tels))
+            self.assertGreaterEqual(len(three_arg_only), 1)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,42 @@ interface ReviewMomentItem extends Moment {
   selected: boolean;
 }
 
+interface ActivityLogEntry {
+  ts?: string;
+  step?: string;
+  message?: string;
+}
+
+interface JobTelemetry {
+  step?: string;
+  phase?: string;
+  detail?: string;
+  speed_bps?: number;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  dl_eta_sec?: number;
+  fragment_index?: number;
+  fragment_count?: number;
+  sections_done?: number;
+  sections_total?: number;
+  active_downloads?: number;
+  whisper_model?: string;
+  segments_found?: number;
+  clips_done?: number;
+  clips_total?: number;
+  clips_count?: number;
+  batch_video_index?: number;
+  batch_video_total?: number;
+  avg_clip_sec?: number;
+  failed_count?: number;
+  layout?: string;
+  resolution?: string;
+  quality?: string;
+  encoder?: string;
+  facecam_locked?: boolean;
+  activity_log?: ActivityLogEntry[];
+}
+
 interface ClipJob {
   id: string;
   status: string;
@@ -32,9 +68,12 @@ interface ClipJob {
   created_at?: string;
   updated_at?: string;
   message?: string | null;
+  telemetry?: JobTelemetry | null;
   input?: {
+    extra_file_paths?: string[];
     clip_config?: {
       enable_hook_banner?: boolean;
+      target_count?: number;
     };
   };
 }
@@ -140,6 +179,59 @@ const formatHmsClock = (totalSec: number): string => {
   return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 };
 
+const looksLikeClipMomentsReply = (
+  raw: string,
+  transcriptPrompt?: string,
+): boolean => {
+  const text = (raw || '').trim();
+  if (!text || text.length < 18) return false;
+  if (transcriptPrompt && text === transcriptPrompt.trim()) return false;
+  // Never misclassify the copied transcript instructions block itself
+  if (
+    /Instructions for AI:/i.test(text) &&
+    /Timestamp:\s*MM:SS\s*-\s*MM:SS/i.test(text)
+  ) {
+    return false;
+  }
+  const hasRealTimestamp =
+    /(?:Timestamp|Time)\s*:\s*(?:\d{1,2}:)?\d{1,2}:\d{2}\s*(?:-|–|—|to)\s*(?:\d{1,2}:)?\d{1,2}:\d{2}/i.test(
+      text,
+    );
+  const hasVideoHeaderOrCaption =
+    /(?:^|\n)\s*VIDEO\s*\d+/i.test(text) ||
+    /(?:^|\n)\s*Caption\s*:/i.test(text);
+  return hasRealTimestamp && hasVideoHeaderOrCaption;
+};
+
+const readClipboardSafe = async (): Promise<string> => {
+  try {
+    if (window.velocityDesktop?.readClipboardText) {
+      return (await window.velocityDesktop.readClipboardText()) || '';
+    }
+    if (navigator.clipboard?.readText && document.hasFocus()) {
+      return (await navigator.clipboard.readText()) || '';
+    }
+  } catch {
+    // Clipboard unavailable or permission declined.
+  }
+  return '';
+};
+
+const writeClipboardSafe = async (text: string): Promise<boolean> => {
+  try {
+    if (window.velocityDesktop?.writeClipboardText) {
+      return await window.velocityDesktop.writeClipboardText(text);
+    }
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Ignore clipboard write failure.
+  }
+  return false;
+};
+
 const splitHmsParts = (totalSec: number | null) => {
   if (totalSec === null || totalSec < 0) {
     return {
@@ -182,7 +274,11 @@ const TERMINAL_STATUSES = new Set([
   'interrupted',
 ]);
 
-const SSE_SETTLE_STATUSES = new Set([...TERMINAL_STATUSES, 'awaiting_review']);
+const SSE_SETTLE_STATUSES = new Set([
+  ...TERMINAL_STATUSES,
+  'awaiting_review',
+  'awaiting_transcript',
+]);
 
 export default function App() {
   const initialPrefs = useRef<Record<string, any> | null>(null);
@@ -235,6 +331,25 @@ export default function App() {
   const [reviewBeforeRender, setReviewBeforeRender] = useState<boolean>(
     p0.reviewBeforeRender ?? false,
   );
+  const [transcribeFirstMode, setTranscribeFirstMode] = useState<boolean>(
+    p0.transcribeFirstMode ?? true,
+  );
+  const [autoClipboardSync, setAutoClipboardSync] = useState<boolean>(
+    p0.autoClipboardSync ?? true,
+  );
+  const [autoClipboardNotice, setAutoClipboardNotice] = useState<string | null>(
+    null,
+  );
+  const [transcriptText, setTranscriptText] = useState<string>('');
+  const [transcriptCount, setTranscriptCount] = useState<number>(0);
+  const [transcriptTargetCount, setTranscriptTargetCount] =
+    useState<number>(targetCount);
+  const [transcriptCopied, setTranscriptCopied] = useState<boolean>(false);
+  const [txtMomentsInput, setTxtMomentsInput] = useState<string>('');
+  const [txtParseErrors, setTxtParseErrors] = useState<string[]>([]);
+  const [parsingTxt, setParsingTxt] = useState<boolean>(false);
+  const autoCopiedJobIdRef = useRef<string | null>(null);
+  const lastImportedClipboardRef = useRef<string>('');
   const [hookVerticalPos, setHookVerticalPos] = useState<number>(
     p0.hookVerticalPos ?? 0.5,
   );
@@ -323,6 +438,9 @@ export default function App() {
   const [jobSearch, setJobSearch] = useState('');
   const [activePreset, setActivePreset] = useState<'gaming' | 'external'>(
     p0.activePreset === 'external' ? 'external' : 'gaming',
+  );
+  const [attachGameplayOnly, setAttachGameplayOnly] = useState<boolean>(
+    p0.attachGameplayOnly ?? false,
   );
   const [clipSort, setClipSort] = useState<'timeline' | 'score'>('timeline');
   const [copiedClipKey, setCopiedClipKey] = useState<string | null>(null);
@@ -748,6 +866,8 @@ export default function App() {
           topicFocus,
           creatorHints,
           reviewBeforeRender,
+          transcribeFirstMode,
+          autoClipboardSync,
           subtitleFont,
           subtitleFontSize,
           subtitleVerticalPos,
@@ -765,6 +885,7 @@ export default function App() {
           kickFullFrameStreamer,
           outputDir,
           activePreset,
+          attachGameplayOnly,
         }),
       );
     } catch {
@@ -785,6 +906,8 @@ export default function App() {
     topicFocus,
     creatorHints,
     reviewBeforeRender,
+    transcribeFirstMode,
+    autoClipboardSync,
     subtitleFont,
     subtitleFontSize,
     subtitleVerticalPos,
@@ -802,6 +925,7 @@ export default function App() {
     kickFullFrameStreamer,
     outputDir,
     activePreset,
+    attachGameplayOnly,
   ]);
 
   useEffect(() => {
@@ -824,6 +948,141 @@ export default function App() {
       );
     }
   }, [job?.id, job?.status, job?.moments]);
+
+  useEffect(() => {
+    if (!job || job.status !== 'awaiting_transcript') {
+      return;
+    }
+    setReviewMoments([]);
+    setTxtParseErrors([]);
+    setAutoClipboardNotice(null);
+    lastImportedClipboardRef.current = '';
+    setTranscriptText('');
+    setTranscriptCount(0);
+    setTranscriptTargetCount(
+      Number(job.input?.clip_config?.target_count || targetCount || 10),
+    );
+    let cancelled = false;
+    void fetch(`${API}/api/jobs/${job.id}/transcript`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then(async (data) => {
+        if (!cancelled && data && typeof data.text === 'string') {
+          setTranscriptText(data.text);
+          setTranscriptCount(Number(data.segment_count || 0));
+          if (data.target_count) {
+            setTranscriptTargetCount(Number(data.target_count));
+          }
+          if (
+            autoClipboardSync &&
+            data.text.trim() &&
+            autoCopiedJobIdRef.current !== job.id
+          ) {
+            autoCopiedJobIdRef.current = job.id;
+            const ok = await writeClipboardSafe(data.text);
+            if (!cancelled && ok) {
+              setTranscriptCopied(true);
+              setAutoClipboardNotice(
+                'Transcript auto-copied! Paste in ChatGPT, copy the VIDEO 1 reply, and switch back here.',
+              );
+              window.setTimeout(() => setTranscriptCopied(false), 2500);
+            }
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [job?.id, job?.status]);
+
+  useEffect(() => {
+    if (!job || job.status !== 'awaiting_transcript' || !autoClipboardSync) {
+      return undefined;
+    }
+    let cancelled = false;
+    let checking = false;
+
+    const syncFromClipboard = async () => {
+      if (cancelled || checking) return;
+      checking = true;
+      try {
+        const rawClip = await readClipboardSafe();
+        const trimmed = rawClip.trim();
+        if (!trimmed || trimmed === lastImportedClipboardRef.current) {
+          return;
+        }
+        if (!looksLikeClipMomentsReply(trimmed, transcriptText)) {
+          return;
+        }
+        lastImportedClipboardRef.current = trimmed;
+        setTxtMomentsInput(rawClip);
+        setParsingTxt(true);
+        setTxtParseErrors([]);
+        setError(null);
+        try {
+          const res = await fetch(
+            `${API}/api/jobs/${job.id}/parse-moments-txt`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ raw_text: rawClip }),
+            },
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(
+              data.detail || `Failed to parse TXT (${res.status})`,
+            );
+          }
+          const parsed: Moment[] = Array.isArray(data.moments)
+            ? data.moments
+            : [];
+          const errs: string[] = Array.isArray(data.errors) ? data.errors : [];
+          if (!cancelled) {
+            setTxtParseErrors(errs);
+            setReviewMoments(parsed.map((m) => ({ ...m, selected: true })));
+            if (parsed.length > 0) {
+              setAutoClipboardNotice(
+                `Auto-imported ${parsed.length} clip${parsed.length === 1 ? '' : 's'} from clipboard! Review below & export.`,
+              );
+            }
+          }
+        } catch (err: any) {
+          if (!cancelled) {
+            setTxtParseErrors([
+              err?.message || 'Failed to parse clipboard TXT',
+            ]);
+          }
+        } finally {
+          if (!cancelled) {
+            setParsingTxt(false);
+          }
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    const onFocus = () => {
+      void syncFromClipboard();
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        void syncFromClipboard();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisChange);
+    const intervalId = window.setInterval(() => {
+      void syncFromClipboard();
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisChange);
+      window.clearInterval(intervalId);
+    };
+  }, [job?.id, job?.status, autoClipboardSync, transcriptText]);
 
   useEffect(() => {
     const hasActiveJob =
@@ -850,9 +1109,36 @@ export default function App() {
       evtSource.onmessage = (e) => {
         const progress = JSON.parse(e.data);
         recordEtaSample(jobId, progress.progress ?? 0, progress.status ?? '');
-        setJob((prev) =>
-          prev && prev.id === jobId ? { ...prev, ...progress } : prev,
-        );
+        let shouldFetchClips = false;
+        setJob((prev) => {
+          if (!prev || prev.id !== jobId) return prev;
+          const liveCount = Number(progress.telemetry?.clips_count ?? 0);
+          if (liveCount > (prev.clips?.length ?? 0)) {
+            shouldFetchClips = true;
+          }
+          return { ...prev, ...progress };
+        });
+        if (shouldFetchClips && !SSE_SETTLE_STATUSES.has(progress.status)) {
+          void fetch(`${API}/api/jobs/${jobId}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((partialJob) => {
+              if (partialJob) {
+                setJob((cur) =>
+                  cur && cur.id === jobId
+                    ? {
+                        ...partialJob,
+                        progress: Math.max(
+                          partialJob.progress ?? 0,
+                          cur.progress ?? 0,
+                        ),
+                        telemetry: cur.telemetry || partialJob.telemetry,
+                      }
+                    : cur,
+                );
+              }
+            })
+            .catch(() => {});
+        }
         if (SSE_SETTLE_STATUSES.has(progress.status)) {
           evtSource.close();
           if (eventSourceRef.current === evtSource) {
@@ -867,6 +1153,11 @@ export default function App() {
             void window.velocityDesktop?.notifyJobDone(
               'VELOCITY AI — Clips Ready',
               progress.message || 'Your clip previews are ready to review.',
+            );
+          } else if (progress.status === 'awaiting_transcript') {
+            void window.velocityDesktop?.notifyJobDone(
+              'VELOCITY AI — Transcript Ready',
+              'Copy your transcript and import VIDEO / Timestamp / Caption TXT.',
             );
           } else if (progress.status === 'awaiting_review') {
             void window.velocityDesktop?.notifyJobDone(
@@ -1114,21 +1405,44 @@ export default function App() {
         throw new Error('Please enter a VOD URL');
       }
 
+      const isAttachGameplayOnly =
+        activePreset === 'external' && attachGameplayOnly;
       const useCustomGp =
         activePreset === 'external' &&
         (selectedGameplayPaths.length > 0 ||
           gameplayPool.length > 0 ||
           Boolean(gameplayFolder.trim()));
+      if (isAttachGameplayOnly && !useCustomGp) {
+        throw new Error(
+          'Select or upload at least 1 External Gameplay video or folder for Attach Gameplay Only mode.',
+        );
+      }
 
-      const buildJobFormData = (localItem?: LocalVideoItem) => {
+      const buildJobFormData = (
+        localItems?: LocalVideoItem[],
+        singleItem?: LocalVideoItem,
+      ) => {
         const fd = new FormData();
         let isKickUrl = false;
-        if (sourceType === 'local' && localItem) {
+        if (sourceType === 'local' && localItems && localItems.length > 1) {
           fd.append('source_type', 'local');
-          if (localItem.path) {
-            fd.append('file_path', localItem.path);
-          } else if (localItem.file) {
-            fd.append('file', localItem.file);
+          const paths: string[] = [];
+          for (const it of localItems) {
+            if (it.path) {
+              paths.push(it.path);
+            } else if (it.file) {
+              fd.append('files', it.file);
+            }
+          }
+          if (paths.length > 0) {
+            fd.append('file_paths_json', JSON.stringify(paths));
+          }
+        } else if (sourceType === 'local' && singleItem) {
+          fd.append('source_type', 'local');
+          if (singleItem.path) {
+            fd.append('file_path', singleItem.path);
+          } else if (singleItem.file) {
+            fd.append('file', singleItem.file);
           }
         } else {
           const normalizedUrl = url.trim().toLowerCase();
@@ -1157,18 +1471,28 @@ export default function App() {
         fd.append('target_count', String(targetCount));
         fd.append(
           'enable_captions',
-          String(enableHookBanner || enableSubtitles),
+          String(
+            isAttachGameplayOnly ? false : enableHookBanner || enableSubtitles,
+          ),
         );
         fd.append('enable_emojis', String(enableEmojis));
-        fd.append('enable_hook_banner', String(enableHookBanner));
-        fd.append('enable_facecam', String(enableFacecam || useCustomGp));
+        fd.append(
+          'enable_hook_banner',
+          String(isAttachGameplayOnly ? false : enableHookBanner),
+        );
+        fd.append(
+          'enable_facecam',
+          String(isAttachGameplayOnly ? false : enableFacecam || useCustomGp),
+        );
         fd.append('facecam_crop_x', '0');
         fd.append('facecam_crop_y', '0');
         fd.append('facecam_crop_w', '0');
         fd.append('facecam_crop_h', '0');
         fd.append(
           'layout_mode',
-          enableFacecam || useCustomGp ? 'split_50' : 'background_fill',
+          isAttachGameplayOnly || enableFacecam || useCustomGp
+            ? 'split_50'
+            : 'background_fill',
         );
         fd.append('caption_vertical_position', String(hookVerticalPos));
         fd.append('caption_horizontal_position', String(hookHorizontalPos));
@@ -1178,7 +1502,10 @@ export default function App() {
         fd.append('caption_corner_radius', String(hookCornerRadius));
         fd.append('caption_duration', String(hookDuration));
         fd.append('hook_theme', hookTheme);
-        fd.append('enable_subtitles', String(enableSubtitles));
+        fd.append(
+          'enable_subtitles',
+          String(isAttachGameplayOnly ? false : enableSubtitles),
+        );
         fd.append('subtitle_font', subtitleFont);
         fd.append('subtitle_font_size', String(subtitleFontSize));
         fd.append('subtitle_vertical_position', String(subtitleVerticalPos));
@@ -1186,7 +1513,19 @@ export default function App() {
         fd.append('subtitle_style', subtitleStyle);
         fd.append('subtitle_highlight_color', subtitleHighlightColor);
         fd.append('censor_profanity', String(censorProfanity));
-        fd.append('review_before_render', String(reviewBeforeRender));
+        fd.append(
+          'review_before_render',
+          String(isAttachGameplayOnly ? false : reviewBeforeRender),
+        );
+        fd.append(
+          'transcribe_only',
+          String(
+            isAttachGameplayOnly
+              ? false
+              : transcribeFirstMode &&
+                  !(sourceType === 'local' && localVideos.length > 1),
+          ),
+        );
         fd.append('normalize_audio', String(normalizeAudio));
         fd.append('render_quality', renderQuality);
         fd.append('color_pop', String(colorPop));
@@ -1198,12 +1537,17 @@ export default function App() {
           fd.append('creator_hints', creatorHints.trim());
         }
         fd.append('enable_custom_gameplay', String(useCustomGp));
+        fd.append('attach_gameplay_only', String(isAttachGameplayOnly));
         fd.append(
           'kick_full_frame_streamer',
-          String(activePreset === 'external' && kickFullFrameStreamer),
+          String(
+            activePreset === 'external' &&
+              (kickFullFrameStreamer || isAttachGameplayOnly),
+          ),
         );
-        const chosenKickLayer =
-          sourceType === 'local'
+        const chosenKickLayer = isAttachGameplayOnly
+          ? ''
+          : sourceType === 'local'
             ? localKickLayerEnabled
               ? localKickLayerStreamer
               : ''
@@ -1236,40 +1580,38 @@ export default function App() {
         return fd;
       };
 
-      const targets: Array<LocalVideoItem | undefined> =
-        sourceType === 'local' ? localVideos : [undefined];
-      const createdJobs: ClipJob[] = [];
+      const formData =
+        sourceType === 'local' && localVideos.length > 1
+          ? buildJobFormData(localVideos, undefined)
+          : buildJobFormData(
+              undefined,
+              sourceType === 'local' ? localVideos[0] : undefined,
+            );
 
-      for (const item of targets) {
-        const res = await fetch(`${API}/api/jobs`, {
-          method: 'POST',
-          body: buildJobFormData(item),
-        });
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          if (res.status === 401 || res.status === 403) {
-            void refreshAuthStatus();
-          }
-          throw new Error(body.detail || `Server error: ${res.status}`);
+      const res = await fetch(`${API}/api/jobs`, {
+        method: 'POST',
+        body: formData,
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        if (res.status === 401 || res.status === 403) {
+          void refreshAuthStatus();
         }
-        const data: ClipJob = await res.json();
-        createdJobs.push(data);
-        recordEtaSample(
-          data.id,
-          data.progress ?? 0,
-          data.status,
-          data.created_at,
-          data.updated_at,
-          true,
-        );
+        throw new Error(body.detail || `Server error: ${res.status}`);
       }
-
-      if (createdJobs.length > 0) {
-        setJob(createdJobs[0]);
-        setActiveTab('workspace');
-        subscribeToProgress(createdJobs[0].id);
-        void refreshJobs();
-      }
+      const createdJob: ClipJob = await res.json();
+      recordEtaSample(
+        createdJob.id,
+        createdJob.progress ?? 0,
+        createdJob.status,
+        createdJob.created_at,
+        createdJob.updated_at,
+        true,
+      );
+      setJob(createdJob);
+      setActiveTab('workspace');
+      subscribeToProgress(createdJob.id);
+      void refreshJobs();
     } catch (e: any) {
       setError(e.message || 'Failed to start clipping job');
       setLoading(false);
@@ -1303,6 +1645,7 @@ export default function App() {
     subtitleHighlightColor,
     censorProfanity,
     reviewBeforeRender,
+    transcribeFirstMode,
     normalizeAudio,
     renderQuality,
     colorPop,
@@ -1314,6 +1657,7 @@ export default function App() {
     localKickLayerEnabled,
     localKickLayerStreamer,
     activePreset,
+    attachGameplayOnly,
     gameplayFolder,
     gameplayPool,
     selectedGameplayPaths,
@@ -1367,6 +1711,81 @@ export default function App() {
       setError(e.message || 'Failed to pause/resume job');
     } finally {
       setTogglingPause(false);
+    }
+  };
+
+  const handleCopyTranscript = async () => {
+    if (!transcriptText) return;
+    const copied = await writeClipboardSafe(transcriptText);
+    if (copied) {
+      setTranscriptCopied(true);
+      setAutoClipboardNotice(
+        autoClipboardSync
+          ? 'Transcript copied — paste in ChatGPT, copy the VIDEO 1 reply, and return here.'
+          : 'Transcript copied to clipboard.',
+      );
+      window.setTimeout(() => setTranscriptCopied(false), 2000);
+    } else {
+      setError('Could not copy transcript to clipboard');
+    }
+  };
+
+  const handleDownloadTranscriptTxt = () => {
+    if (!job || !transcriptText) return;
+    const blob = new Blob([transcriptText], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const dlUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = dlUrl;
+    a.download = `${job.id}_transcript.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(dlUrl);
+  };
+
+  const handleParseTxtMoments = async (rawOverride?: string) => {
+    if (!job) return;
+    const raw = rawOverride !== undefined ? rawOverride : txtMomentsInput;
+    if (!raw.trim()) {
+      setTxtParseErrors([
+        'Paste or upload a TXT file with VIDEO / Timestamp / Caption entries first.',
+      ]);
+      return;
+    }
+    setParsingTxt(true);
+    setTxtParseErrors([]);
+    setError(null);
+    try {
+      const res = await fetch(`${API}/api/jobs/${job.id}/parse-moments-txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw_text: raw }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Failed to parse TXT (${res.status})`);
+      }
+      const parsed: Moment[] = Array.isArray(data.moments) ? data.moments : [];
+      const errs: string[] = Array.isArray(data.errors) ? data.errors : [];
+      setTxtParseErrors(errs);
+      setReviewMoments(parsed.map((m) => ({ ...m, selected: true })));
+    } catch (e: any) {
+      setTxtParseErrors([e.message || 'Failed to parse TXT moments']);
+    } finally {
+      setParsingTxt(false);
+    }
+  };
+
+  const handleTxtFileUpload = async (file: File | null | undefined) => {
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setTxtMomentsInput(content);
+      await handleParseTxtMoments(content);
+    } catch (e: any) {
+      setTxtParseErrors([e?.message || 'Failed to read TXT file']);
     }
   };
 
@@ -1728,8 +2147,12 @@ export default function App() {
   const formatJobSource = (item: ClipJob) => {
     const raw = item.source_video_path || '';
     if (!raw) return 'Stream VOD Job';
-    const name = raw.split(/[\\/]/).pop() || raw;
-    return name.replace(/^[0-9a-f]{8,32}_/i, '');
+    const name = (raw.split(/[\\/]/).pop() || raw).replace(
+      /^[0-9a-f]{8,32}_/i,
+      '',
+    );
+    const extraCount = item.input?.extra_file_paths?.length || 0;
+    return extraCount > 0 ? `${name} (+${extraCount} more)` : name;
   };
 
   const hasExternalGameplay =
@@ -1816,20 +2239,42 @@ export default function App() {
     );
   });
 
+  const formatBytesCompact = (bytes?: number | null): string => {
+    if (!bytes || bytes <= 0) return '0 MB';
+    if (bytes >= 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
   const getPipelineStages = (activeJob: ClipJob) => {
     const p = activeJob.progress || 0;
+    const step = (activeJob.current_step || '').toLowerCase();
     const isDone = activeJob.status === 'completed';
     const isErr =
       activeJob.status === 'failed' || activeJob.status === 'interrupted';
     const labels = [
       'Media & Audio',
       'Whisper CUDA',
-      'Gemma AI Moments',
-      'NVENC 9:16 Render',
+      activeJob.status === 'awaiting_transcript' || step === 'transcript_ready'
+        ? 'TXT Moments'
+        : 'AI Moments',
+      step === 'fetching_sections' ? '1080p Clip Fetch' : 'NVENC 9:16 Render',
     ];
     const thresholds = [0.15, 0.45, 0.72, 0.99];
     return labels.map((label, idx) => {
       if (isDone) return { label, state: 'done' as const };
+      if (
+        idx === 3 &&
+        (step === 'fetching_sections' || step === 'assembling')
+      ) {
+        return !isErr && p < 0.99
+          ? { label, state: 'active' as const }
+          : {
+              label,
+              state: p >= 0.99 ? ('done' as const) : ('pending' as const),
+            };
+      }
       const doneCut = thresholds[idx];
       const prevCut = idx === 0 ? 0 : thresholds[idx - 1];
       if (p >= doneCut) return { label, state: 'done' as const };
@@ -1852,6 +2297,14 @@ export default function App() {
       };
     }
     if (SSE_SETTLE_STATUSES.has(activeJob.status)) {
+      if (activeJob.status === 'awaiting_transcript') {
+        return {
+          isActive: false,
+          etaLabel: 'Transcript ready · Import TXT',
+          elapsedLabel: null,
+          sidebarEta: 'Transcript',
+        };
+      }
       if (activeJob.status === 'awaiting_review') {
         return {
           isActive: false,
@@ -2335,17 +2788,19 @@ export default function App() {
                         <span>{item.id}</span>
                         <span>·</span>
                         <span>
-                          {liveItem.status === 'awaiting_review'
-                            ? `${liveItem.moments?.length || 0} moments · Review`
-                            : liveItem.status === 'cancelled'
-                              ? 'Cancelled'
-                              : !TERMINAL_STATUSES.has(liveItem.status)
-                                ? `${Math.round((liveItem.progress || 0) * 100)}%${
-                                    itemEta.sidebarEta
-                                      ? ` · ${itemEta.sidebarEta}`
-                                      : ''
-                                  }`
-                                : `${item.clips?.length || 0} clips`}
+                          {liveItem.status === 'awaiting_transcript'
+                            ? 'Transcript · Import TXT'
+                            : liveItem.status === 'awaiting_review'
+                              ? `${liveItem.moments?.length || 0} moments · Review`
+                              : liveItem.status === 'cancelled'
+                                ? 'Cancelled'
+                                : !TERMINAL_STATUSES.has(liveItem.status)
+                                  ? `${Math.round((liveItem.progress || 0) * 100)}%${
+                                      itemEta.sidebarEta
+                                        ? ` · ${itemEta.sidebarEta}`
+                                        : ''
+                                    }`
+                                  : `${item.clips?.length || 0} clips`}
                         </span>
                       </span>
                     </button>
@@ -2600,9 +3055,26 @@ export default function App() {
                 <div>
                   <h1>Create Stream Clips</h1>
                   <p>
-                    Configure your stream source, AI moment detection, layout,
-                    and vertical overlays.
+                    Configure your stream source, AI workflow, vertical layout,
+                    and real-time overlays.
                   </p>
+                </div>
+                <div className="studio-hero-chips">
+                  <span
+                    className={`hero-stat-pill ${
+                      transcribeFirstMode ? 'emerald' : 'accent'
+                    }`}
+                  >
+                    {transcribeFirstMode
+                      ? 'Workflow · Transcript → TXT'
+                      : 'Workflow · Full Auto AI'}
+                  </span>
+                  <span className="hero-stat-pill">
+                    {activePreset === 'external' || enableFacecam
+                      ? 'Layout · 50/50 Split'
+                      : 'Layout · Center Fit'}
+                  </span>
+                  <span className="hero-stat-pill accent">1080×1920 9:16</span>
                 </div>
               </div>
 
@@ -2615,7 +3087,8 @@ export default function App() {
                   }`}
                   onClick={() => applyPreset('gaming')}
                 >
-                  Gaming 50/50 Split
+                  <span>Gaming 50/50 Split</span>
+                  <span className="preset-pill-sub">Facecam + Stream</span>
                 </button>
                 <button
                   type="button"
@@ -2624,7 +3097,8 @@ export default function App() {
                   }`}
                   onClick={() => applyPreset('external')}
                 >
-                  External Gameplay + Word Pop
+                  <span>External Gameplay + Word Pop</span>
+                  <span className="preset-pill-sub">Corner Cam + Pool</span>
                 </button>
               </div>
 
@@ -3135,31 +3609,60 @@ export default function App() {
                           </span>
                         </label>
                       ) : (
-                        <label
-                          className={`switch-card ${
-                            kickFullFrameStreamer ? 'on' : ''
-                          }`}
-                        >
-                          <span className="switch-text">
-                            <span className="switch-title">
-                              IRL Full-Frame Top
+                        <>
+                          <label
+                            className={`switch-card ${
+                              kickFullFrameStreamer ? 'on' : ''
+                            }`}
+                          >
+                            <span className="switch-text">
+                              <span className="switch-title">
+                                IRL Full-Frame Top
+                              </span>
+                              <span className="switch-desc">
+                                Full streamer frame on top 50% (untick for
+                                corner webcam)
+                              </span>
                             </span>
-                            <span className="switch-desc">
-                              Full streamer frame on top 50% (untick for corner
-                              webcam)
+                            <span className="switch-control">
+                              <input
+                                type="checkbox"
+                                checked={kickFullFrameStreamer}
+                                disabled={attachGameplayOnly}
+                                onChange={(e) =>
+                                  setKickFullFrameStreamer(e.target.checked)
+                                }
+                              />
+                              <span className="switch-slider" />
                             </span>
-                          </span>
-                          <span className="switch-control">
-                            <input
-                              type="checkbox"
-                              checked={kickFullFrameStreamer}
-                              onChange={(e) =>
-                                setKickFullFrameStreamer(e.target.checked)
-                              }
-                            />
-                            <span className="switch-slider" />
-                          </span>
-                        </label>
+                          </label>
+                          <label
+                            className={`switch-card ${
+                              attachGameplayOnly ? 'on' : ''
+                            }`}
+                          >
+                            <span className="switch-text">
+                              <span className="switch-title">
+                                Attach Gameplay Only (No Cut / No Edit)
+                              </span>
+                              <span className="switch-desc">
+                                Keep uploaded video(s) uncut from start to end
+                                on top 50%, add gameplay underneath, and remove
+                                Kick logo if present
+                              </span>
+                            </span>
+                            <span className="switch-control">
+                              <input
+                                type="checkbox"
+                                checked={attachGameplayOnly}
+                                onChange={(e) =>
+                                  setAttachGameplayOnly(e.target.checked)
+                                }
+                              />
+                              <span className="switch-slider" />
+                            </span>
+                          </label>
+                        </>
                       )}
                     </div>
 
@@ -3645,6 +4148,36 @@ export default function App() {
                       </label>
 
                       <label
+                        className={`switch-card full-span featured-mode ${
+                          transcribeFirstMode ? 'on' : ''
+                        }`}
+                      >
+                        <span className="switch-text">
+                          <span className="switch-title">
+                            Transcript → TXT Clips Mode (Default)
+                            {transcribeFirstMode && (
+                              <span className="mode-badge-mini">ACTIVE</span>
+                            )}
+                          </span>
+                          <span className="switch-desc">
+                            {transcribeFirstMode
+                              ? 'Transcribe first, copy transcript & import VIDEO / Timestamp / Caption TXT'
+                              : 'OFF — Full Automatic AI selects moments & writes hooks automatically'}
+                          </span>
+                        </span>
+                        <span className="switch-control">
+                          <input
+                            type="checkbox"
+                            checked={transcribeFirstMode}
+                            onChange={(e) =>
+                              setTranscribeFirstMode(e.target.checked)
+                            }
+                          />
+                          <span className="switch-slider" />
+                        </span>
+                      </label>
+
+                      <label
                         className={`switch-card full-span ${
                           reviewBeforeRender ? 'on' : ''
                         }`}
@@ -3957,7 +4490,7 @@ export default function App() {
                           <path d="M21 12a9 9 0 1 1-6.219-8.56" />
                         </svg>
                         {sourceType === 'local' && localVideos.length > 1
-                          ? `Queueing ${localVideos.length} Videos...`
+                          ? `Starting Batch (${localVideos.length} Videos)...`
                           : 'Processing Stream...'}
                       </>
                     ) : (
@@ -3971,10 +4504,8 @@ export default function App() {
                           <path d="M13 2L4.5 13.5H11L10 22L19.5 10.5H13L13 2Z" />
                         </svg>
                         {sourceType === 'local' && localVideos.length > 1
-                          ? reviewBeforeRender
-                            ? `Analyze & Review ${localVideos.length} Videos`
-                            : `Queue & Export All ${localVideos.length} Videos`
-                          : 'Start Automatic Clipping'}
+                          ? `Process All ${localVideos.length} Videos (1 Batch)`
+                          : "Let's Do Clipping"}
                       </>
                     )}
                   </button>
@@ -4053,75 +4584,487 @@ export default function App() {
                 </div>
               ) : (
                 <div className="panel-stack">
-                  <section className="studio-card">
-                    <div className="pipeline-stepper">
-                      {getPipelineStages(job).map((st, idx) => (
-                        <div key={st.label} className={`step-node ${st.state}`}>
-                          <span className="step-bullet">
-                            {st.state === 'done' ? '✓' : idx + 1}
-                          </span>
-                          <span>{st.label}</span>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="progress-meta-row">
-                      <span>
-                        <span
-                          className={`status-pill ${job.status}`}
-                          style={{ marginRight: '10px' }}
-                        >
-                          {job.status}
-                        </span>
-                        {job.message || job.current_step || job.status}
-                      </span>
-                      <span className="progress-meta-right">
-                        {activeJobEta?.elapsedLabel && (
-                          <span className="elapsed-note">
-                            {activeJobEta.elapsedLabel}
-                          </span>
-                        )}
-                        {activeJobEta?.etaLabel && (
-                          <span
-                            className={`eta-pill ${
-                              activeJobEta.isActive ? '' : 'done'
-                            }`}
-                          >
-                            {activeJobEta.etaLabel}
-                          </span>
-                        )}
-                        <span className="progress-pct">
-                          {(job.progress * 100).toFixed(0)}%
-                        </span>
-                      </span>
-                    </div>
-                    <div className="progress-bar">
-                      <div
-                        className="progress-fill"
-                        style={{ width: `${Math.round(job.progress * 100)}%` }}
-                      />
-                    </div>
-                    {job.error && (
-                      <div
-                        className="error-banner"
-                        style={{ marginTop: '12px' }}
-                      >
-                        {job.error}
-                      </div>
-                    )}
-                  </section>
+                  {(() => {
+                    const t = job.telemetry || {};
+                    const isSettled = SSE_SETTLE_STATUSES.has(job.status);
+                    const speedBps = t.speed_bps ?? 0;
+                    const dlBytes = t.downloaded_bytes ?? 0;
+                    const totalBytes = t.total_bytes ?? 0;
+                    const sectionsTotal = t.sections_total ?? 0;
+                    const sectionsDone = t.sections_done ?? 0;
+                    const clipsTotal = t.clips_total ?? 0;
+                    const clipsDone = t.clips_done ?? 0;
+                    const logs = Array.isArray(t.activity_log)
+                      ? [...t.activity_log].reverse()
+                      : [];
+                    const mbps = (speedBps * 8) / 1_000_000;
+                    const mbPerSec = speedBps / (1024 * 1024);
 
-                  {job.status === 'awaiting_review' && (
+                    const netPrimary =
+                      speedBps > 0
+                        ? `${mbPerSec.toFixed(2)} MB/s`
+                        : sectionsTotal > 0 && sectionsDone >= sectionsTotal
+                          ? 'Transfer Complete'
+                          : dlBytes > 0 && isSettled
+                            ? 'Complete'
+                            : !isSettled &&
+                                (job.current_step === 'downloading' ||
+                                  job.current_step === 'fetching_sections')
+                              ? 'Connecting...'
+                              : 'Standby';
+                    const netSub =
+                      speedBps > 0
+                        ? `${mbps.toFixed(1)} Mbps${t.dl_eta_sec ? ` · ETA ${t.dl_eta_sec}s` : ''}`
+                        : t.active_downloads
+                          ? `${t.active_downloads} active stream${t.active_downloads > 1 ? 's' : ''}`
+                          : dlBytes > 0
+                            ? `${formatBytesCompact(dlBytes)} received`
+                            : 'No active network stream';
+
+                    const mediaPrimary =
+                      sectionsTotal > 0
+                        ? `${sectionsDone}/${sectionsTotal} Sections`
+                        : dlBytes > 0
+                          ? totalBytes > 0
+                            ? `${formatBytesCompact(dlBytes)} / ${formatBytesCompact(totalBytes)}`
+                            : formatBytesCompact(dlBytes)
+                          : t.segments_found
+                            ? `${t.segments_found} Segments`
+                            : job.video_duration
+                              ? formatDurationCompact(
+                                  Math.round(job.video_duration),
+                                )
+                              : 'Initializing';
+                    const mediaSub =
+                      sectionsTotal > 0
+                        ? `${formatBytesCompact(dlBytes)} fetched${t.active_downloads ? ` · ${t.active_downloads} parallel` : ''}`
+                        : t.fragment_count
+                          ? `Fragment ${t.fragment_index ?? 0}/${t.fragment_count}`
+                          : job.video_duration
+                            ? `VOD Length: ${formatDurationCompact(Math.round(job.video_duration))}`
+                            : t.phase || 'Source media probe';
+
+                    const enginePrimary =
+                      clipsTotal > 0
+                        ? `${clipsDone}/${clipsTotal} Rendered`
+                        : job.moments.length > 0
+                          ? `${job.moments.length} Moments`
+                          : t.whisper_model
+                            ? `Whisper ${t.whisper_model}`
+                            : job.current_step || job.status;
+                    const engineSub =
+                      clipsTotal > 0
+                        ? `${t.avg_clip_sec ? `~${t.avg_clip_sec.toFixed(1)}s avg/clip` : 'Encoding 9:16'}${t.failed_count ? ` · ${t.failed_count} failed` : ''}`
+                        : t.segments_found
+                          ? `${t.segments_found} dialogue lines indexed`
+                          : t.whisper_model
+                            ? `Model: ${t.whisper_model} CUDA`
+                            : 'Pipeline engine status';
+
+                    const profilePrimary = t.encoder
+                      ? `${t.resolution || '1080×1920'} · ${t.encoder.toUpperCase()}`
+                      : t.resolution || '1080×1920 · 9:16';
+                    const profileSub = t.layout
+                      ? `${t.layout} · ${t.quality || 'high'} quality`
+                      : `Target: ${job.input?.clip_config?.target_count ?? 'Auto'} clips`;
+
+                    return (
+                      <section className="studio-card telemetry-deck">
+                        <div className="telemetry-deck-header">
+                          <span className="telemetry-deck-title">
+                            <span>Live Export Telemetry</span>
+                          </span>
+                          <span
+                            className={`live-beacon ${isSettled ? 'settled' : ''}`}
+                          >
+                            <span className="live-beacon-dot" />
+                            {isSettled
+                              ? job.status.replace(/_/g, ' ')
+                              : job.status === 'paused'
+                                ? 'Paused'
+                                : 'Live Stream'}
+                          </span>
+                        </div>
+
+                        <div className="pipeline-stepper">
+                          {getPipelineStages(job).map((st, idx) => (
+                            <div
+                              key={st.label}
+                              className={`step-node ${st.state}`}
+                            >
+                              <span className="step-bullet">
+                                {st.state === 'done' ? '✓' : idx + 1}
+                              </span>
+                              <span>{st.label}</span>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="progress-meta-row">
+                          <span>
+                            <span
+                              className={`status-pill ${job.status}`}
+                              style={{ marginRight: '10px' }}
+                            >
+                              {job.status}
+                            </span>
+                            {t.detail ||
+                              job.message ||
+                              job.current_step ||
+                              job.status}
+                          </span>
+                          <span className="progress-meta-right">
+                            {activeJobEta?.elapsedLabel && (
+                              <span className="elapsed-note">
+                                {activeJobEta.elapsedLabel}
+                              </span>
+                            )}
+                            {activeJobEta?.etaLabel && (
+                              <span
+                                className={`eta-pill ${
+                                  activeJobEta.isActive ? '' : 'done'
+                                }`}
+                              >
+                                {activeJobEta.etaLabel}
+                              </span>
+                            )}
+                            <span className="progress-pct">
+                              {(job.progress * 100).toFixed(0)}%
+                            </span>
+                          </span>
+                        </div>
+
+                        <div className="progress-bar">
+                          <div
+                            className={`progress-fill ${!isSettled && job.status !== 'paused' ? 'active' : ''}`}
+                            style={{
+                              width: `${Math.round(job.progress * 100)}%`,
+                            }}
+                          />
+                        </div>
+
+                        <div className="telemetry-grid">
+                          <div
+                            className={`telemetry-tile ${speedBps > 0 ? 'highlight-cyan' : ''}`}
+                          >
+                            <div className="telemetry-label">
+                              <span>Internet Speed</span>
+                              {speedBps > 0 && <span>LIVE</span>}
+                            </div>
+                            <div className="telemetry-value">{netPrimary}</div>
+                            <div className="telemetry-sub" title={netSub}>
+                              {netSub}
+                            </div>
+                          </div>
+
+                          <div
+                            className={`telemetry-tile ${sectionsTotal > 0 || dlBytes > 0 ? 'highlight-indigo' : ''}`}
+                          >
+                            <div className="telemetry-label">
+                              <span>Media &amp; Transfer</span>
+                            </div>
+                            <div className="telemetry-value">
+                              {mediaPrimary}
+                            </div>
+                            <div className="telemetry-sub" title={mediaSub}>
+                              {mediaSub}
+                            </div>
+                          </div>
+
+                          <div
+                            className={`telemetry-tile ${clipsTotal > 0 ? 'highlight-emerald' : ''}`}
+                          >
+                            <div className="telemetry-label">
+                              <span>AI &amp; Render Engine</span>
+                            </div>
+                            <div className="telemetry-value">
+                              {enginePrimary}
+                            </div>
+                            <div className="telemetry-sub" title={engineSub}>
+                              {engineSub}
+                            </div>
+                          </div>
+
+                          <div className="telemetry-tile">
+                            <div className="telemetry-label">
+                              <span>Output Profile</span>
+                            </div>
+                            <div className="telemetry-value">
+                              {profilePrimary}
+                            </div>
+                            <div className="telemetry-sub" title={profileSub}>
+                              {profileSub}
+                            </div>
+                          </div>
+                        </div>
+
+                        {(t.facecam_locked ||
+                          t.whisper_model ||
+                          t.encoder ||
+                          t.layout ||
+                          t.active_downloads) && (
+                          <div className="telemetry-chip-row">
+                            {t.facecam_locked && (
+                              <span className="telemetry-chip locked">
+                                Main Facecam Locked
+                              </span>
+                            )}
+                            {t.encoder && (
+                              <span className="telemetry-chip accent">
+                                Encoder: {t.encoder.toUpperCase()}
+                              </span>
+                            )}
+                            {t.layout && (
+                              <span className="telemetry-chip">
+                                Layout: {t.layout}
+                              </span>
+                            )}
+                            {t.whisper_model && (
+                              <span className="telemetry-chip">
+                                Whisper: {t.whisper_model}
+                              </span>
+                            )}
+                            {Boolean(t.active_downloads) && (
+                              <span className="telemetry-chip accent">
+                                {t.active_downloads} Active Downloads
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {logs.length > 0 && (
+                          <div className="telemetry-activity">
+                            <div className="telemetry-activity-head">
+                              <span>Recent Engine Activity</span>
+                              <span>{logs.length} events</span>
+                            </div>
+                            <div className="telemetry-activity-list">
+                              {logs.map((entry, idx) => (
+                                <div
+                                  key={`${entry.ts || idx}-${entry.message || idx}`}
+                                  className={`telemetry-activity-item ${idx === 0 ? 'latest' : ''}`}
+                                >
+                                  <span className="telemetry-activity-ts">
+                                    {entry.ts || '--:--:--'}
+                                  </span>
+                                  <span className="telemetry-activity-step">
+                                    {(entry.step || 'step').replace(/_/g, ' ')}
+                                  </span>
+                                  <span>{entry.message}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {job.error && (
+                          <div
+                            className="error-banner"
+                            style={{ marginTop: '12px' }}
+                          >
+                            {job.error}
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })()}
+
+                  {job.status === 'awaiting_transcript' && (
                     <section className="studio-card">
                       <div className="clips-header">
                         <div>
                           <div className="card-title">
-                            Review &amp; Edit Detected Moments (
-                            {reviewMoments.filter((m) => m.selected).length}/
-                            {reviewMoments.length} selected)
+                            <span className="step-pill">STEP 01</span>
+                            Transcript Ready ({transcriptCount} segments ·
+                            Requested: {transcriptTargetCount} videos)
                           </div>
                           <span className="muted-note">
-                            Uncheck unwanted clips, tweak start/end bounds, or
-                            rewrite hook headlines before encoding.
+                            Includes requested clip count (
+                            {transcriptTargetCount} videos) and format prompt
+                            for ChatGPT. Copy or download, then paste/upload the
+                            TXT below.
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            display: 'flex',
+                            gap: '8px',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                          }}
+                        >
+                          <label
+                            className={`telemetry-chip ${autoClipboardSync ? 'locked' : ''}`}
+                            style={{ cursor: 'pointer', userSelect: 'none' }}
+                            title="Automatically copy ready transcript and auto-import ChatGPT VIDEO 1 replies from your clipboard"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={autoClipboardSync}
+                              onChange={(e) =>
+                                setAutoClipboardSync(e.target.checked)
+                              }
+                              style={{ marginRight: '5px' }}
+                            />
+                            Auto-Clipboard Sync{' '}
+                            {autoClipboardSync ? 'ON' : 'OFF'}
+                          </label>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void handleCopyTranscript()}
+                            disabled={!transcriptText}
+                          >
+                            {transcriptCopied ? 'Copied!' : 'Copy Transcript'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={handleDownloadTranscriptTxt}
+                            disabled={!transcriptText}
+                          >
+                            Download .txt
+                          </button>
+                        </div>
+                      </div>
+
+                      {autoClipboardNotice && (
+                        <div
+                          className="telemetry-chip accent"
+                          style={{
+                            marginTop: '10px',
+                            display: 'inline-flex',
+                            padding: '5px 12px',
+                          }}
+                        >
+                          {autoClipboardNotice}
+                        </div>
+                      )}
+
+                      <textarea
+                        className="field-input"
+                        readOnly
+                        rows={8}
+                        style={{
+                          width: '100%',
+                          fontFamily: 'monospace',
+                          fontSize: '12px',
+                          lineHeight: '1.45',
+                          marginTop: '10px',
+                          resize: 'vertical',
+                        }}
+                        value={
+                          transcriptText || 'Loading formatted transcript...'
+                        }
+                      />
+
+                      <div style={{ marginTop: '16px' }}>
+                        <div className="clips-header">
+                          <div>
+                            <div className="card-title">
+                              <span className="step-pill">STEP 02</span>
+                              Import Clips TXT (VIDEO / Timestamp / Caption)
+                            </div>
+                            <span className="muted-note">
+                              Exact caption wording and multi-person names from
+                              Caption: are preserved untouched above Whisper
+                              subtitles.
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              display: 'flex',
+                              gap: '8px',
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <label
+                              className="btn-secondary"
+                              style={{
+                                cursor: 'pointer',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              Upload .txt File
+                              <input
+                                type="file"
+                                accept=".txt,text/plain"
+                                style={{ display: 'none' }}
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  void handleTxtFileUpload(f);
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="btn-primary-gradient"
+                              style={{ width: 'auto', padding: '8px 16px' }}
+                              disabled={parsingTxt || !txtMomentsInput.trim()}
+                              onClick={() => void handleParseTxtMoments()}
+                            >
+                              {parsingTxt ? 'Parsing...' : 'Preview Clips'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <textarea
+                          className="field-input"
+                          rows={7}
+                          style={{
+                            width: '100%',
+                            fontFamily: 'monospace',
+                            fontSize: '12px',
+                            lineHeight: '1.45',
+                            marginTop: '10px',
+                            resize: 'vertical',
+                          }}
+                          placeholder={`VIDEO 1\nTimestamp: 03:15 - 04:15\nCaption: N3ON tells Nevaeh something unexpected.\n\nVIDEO 2\nTimestamp: 12:36 - 13:30\nCaption: N3ON surprises Nevaeh with a special gift.`}
+                          value={txtMomentsInput}
+                          onChange={(e) => setTxtMomentsInput(e.target.value)}
+                        />
+
+                        {txtParseErrors.length > 0 && (
+                          <div
+                            className="error-banner"
+                            style={{ marginTop: '10px' }}
+                          >
+                            {txtParseErrors.map((errMsg, errIdx) => (
+                              <div key={errIdx}>{errMsg}</div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  )}
+
+                  {(job.status === 'awaiting_review' ||
+                    (job.status === 'awaiting_transcript' &&
+                      reviewMoments.length > 0)) && (
+                    <section className="studio-card">
+                      <div className="clips-header">
+                        <div>
+                          <div className="card-title">
+                            {job.status === 'awaiting_transcript' ? (
+                              <>
+                                <span className="step-pill">STEP 03</span>
+                                Preview &amp; Edit Imported Clips (
+                                {reviewMoments.filter((m) => m.selected).length}
+                                /{reviewMoments.length} selected)
+                              </>
+                            ) : (
+                              `Review & Edit Detected Moments (${reviewMoments.filter((m) => m.selected).length}/${reviewMoments.length} selected)`
+                            )}
+                          </div>
+                          <span className="muted-note">
+                            Uncheck unwanted clips, tweak start/end bounds
+                            (±3s), or edit captions before encoding 1080p clips.
+                            {job.status === 'awaiting_transcript' &&
+                            reviewMoments.length !== transcriptTargetCount
+                              ? ` (Requested ${transcriptTargetCount} videos · Imported ${reviewMoments.length})`
+                              : ''}
                           </span>
                         </div>
                         <button
@@ -4136,7 +5079,9 @@ export default function App() {
                         >
                           {renderingApproved
                             ? 'Starting Render...'
-                            : `Render ${reviewMoments.filter((m) => m.selected).length} Approved Clips`}
+                            : job.status === 'awaiting_transcript'
+                              ? `Render ${reviewMoments.filter((m) => m.selected).length} Clips (1080p)`
+                              : `Render ${reviewMoments.filter((m) => m.selected).length} Approved Clips`}
                         </button>
                       </div>
                       <div className="review-moment-list">
@@ -4163,7 +5108,11 @@ export default function App() {
                                     );
                                   }}
                                 />
-                                <span>Moment #{idx + 1}</span>
+                                <span>
+                                  {job.status === 'awaiting_transcript'
+                                    ? `VIDEO ${idx + 1}`
+                                    : `Moment #${idx + 1}`}
+                                </span>
                               </label>
                               <div className="review-row-badges">
                                 <span className="score-badge">
@@ -4234,8 +5183,9 @@ export default function App() {
                                 &rdquo;
                               </p>
                             )}
-                            {job.input?.clip_config?.enable_hook_banner !==
-                              false && (
+                            {(job.status === 'awaiting_transcript' ||
+                              job.input?.clip_config?.enable_hook_banner !==
+                                false) && (
                               <input
                                 className="field-input review-hook-input"
                                 type="text"
@@ -4448,6 +5398,7 @@ export default function App() {
                                     <div className="clip-video-shell">
                                       <video
                                         src={`${API}/api/clips/${job.id}/${i}`}
+                                        preload="metadata"
                                         controls
                                       />
                                     </div>

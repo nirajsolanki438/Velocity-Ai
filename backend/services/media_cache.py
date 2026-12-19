@@ -575,3 +575,84 @@ class MediaCache:
                         target.unlink()
                     except OSError:
                         pass
+
+
+_OLLAMA_LAST_START_ATTEMPT: float = 0.0
+
+
+def ensure_ollama_running(
+    ollama_url: str = "http://127.0.0.1:11434",
+    timeout_s: float = 6.0,
+    cancel_check=None,
+) -> bool:
+    """
+    Ensure local Ollama server is reachable; auto-launch `ollama serve` on Windows if installed.
+    Returns True if `/api/tags` responds 200, False otherwise. Never bypasses mocked `urlopen`.
+    """
+    import subprocess
+    import time
+    import urllib.request
+
+    global _OLLAMA_LAST_START_ATTEMPT
+    # Skip probe & subprocess launch when tests monkeypatch urllib.request.urlopen
+    if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+        return False
+
+    tags_url = f"{ollama_url.rstrip('/')}/api/tags"
+    parsed = urlparse(tags_url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+
+    try:
+        req = urllib.request.Request(tags_url)
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            if getattr(resp, "status", 200) == 200:
+                return True
+    except Exception:
+        pass
+
+    now = time.time()
+    if now - _OLLAMA_LAST_START_ATTEMPT < 20.0:
+        return False
+    _OLLAMA_LAST_START_ATTEMPT = now
+
+    ollama_exe = shutil.which("ollama")
+    if not ollama_exe and os.name == "nt":
+        candidate = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+        if candidate.is_file():
+            ollama_exe = str(candidate)
+    if not ollama_exe:
+        return False
+
+    try:
+        kwargs: Dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        subprocess.Popen([ollama_exe, "serve"], **kwargs)
+        logger.info("Auto-started local Ollama service (%s)", ollama_exe)
+    except Exception as exc:
+        logger.warning("Failed to auto-start Ollama (%s): %s", ollama_exe, exc)
+        return False
+
+    deadline = time.time() + max(1.0, float(timeout_s))
+    while time.time() < deadline:
+        if cancel_check and cancel_check():
+            raise RuntimeError("Job cancelled by user")
+        time.sleep(0.35)
+        try:
+            req = urllib.request.Request(tags_url)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    return True
+        except Exception:
+            pass
+    return False

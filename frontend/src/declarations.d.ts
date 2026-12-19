@@ -17,6 +17,8 @@ interface VelocityDesktopBridge {
     error: string | null;
   }>;
   notifyJobDone: (title: string, body: string) => Promise<boolean>;
+  readClipboardText?: () => Promise<string>;
+  writeClipboardText?: (text: string) => Promise<boolean>;
 }
 
 interface Window {

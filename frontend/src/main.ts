@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   Menu,
@@ -455,6 +456,23 @@ app.whenReady().then(() => {
       return true;
     },
   );
+
+  ipcMain.handle('clipboard:read-text', () => {
+    try {
+      return clipboard.readText() || '';
+    } catch {
+      return '';
+    }
+  });
+
+  ipcMain.handle('clipboard:write-text', (_event, text: string) => {
+    try {
+      clipboard.writeText(typeof text === 'string' ? text : '');
+      return true;
+    } catch {
+      return false;
+    }
+  });
 
   void ensureBackendRunning();
   createWindow();

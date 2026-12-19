@@ -1,5 +1,5 @@
 from pydantic import BaseModel, HttpUrl, Field
-from typing import Optional, List, Literal
+from typing import Any, Dict, Optional, List, Literal
 from enum import Enum
 import uuid
 from datetime import datetime
@@ -10,6 +10,7 @@ class JobStatus(str, Enum):
     DOWNLOADING = "downloading"
     TRANSCRIBING = "transcribing"
     DETECTING_MOMENTS = "detecting_moments"
+    AWAITING_TRANSCRIPT = "awaiting_transcript"
     AWAITING_REVIEW = "awaiting_review"
     ASSEMBLING_CLIPS = "assembling_clips"
     PAUSED = "paused"
@@ -99,6 +100,7 @@ class ClipConfig(BaseModel):
     hook_theme: Literal["light", "dark"] = "light"
     censor_profanity: bool = True
     review_before_render: bool = False
+    transcribe_only: bool = False
     normalize_audio: bool = True
     render_quality: Literal["fast", "high"] = "fast"
     color_pop: bool = False
@@ -111,6 +113,7 @@ class ClipConfig(BaseModel):
     clip_range_end: Optional[float] = Field(default=None, gt=0.0)
     # Kick / custom external gameplay pool (bottom 50% in split_50)
     enable_custom_gameplay: bool = False
+    attach_gameplay_only: bool = False
     kick_full_frame_streamer: bool = False
     kick_streamer_overlay: Optional[str] = None
     gameplay_folder: Optional[str] = None
@@ -121,6 +124,7 @@ class ClipConfig(BaseModel):
 class VideoInput(BaseModel):
     source_type: VideoSourceType
     file_path: Optional[str] = None
+    extra_file_paths: List[str] = Field(default_factory=list)
     url: Optional[HttpUrl] = None
     clip_config: ClipConfig = ClipConfig()
 
@@ -134,6 +138,7 @@ class Moment(BaseModel):
     description: str
     transcript_segment: str
     hook_text: Optional[str] = None
+    source_file_path: Optional[str] = None
     participants: List[str] = Field(default_factory=list)
     speaker_turns: List[str] = Field(default_factory=list)
     interaction_summary: Optional[str] = None
@@ -158,6 +163,7 @@ class ClipJob(BaseModel):
     source_video_path: Optional[str] = None
     transcript_path: Optional[str] = None
     video_duration: Optional[float] = None
+    telemetry: Optional[Dict[str, Any]] = None
 
 
 class JobProgress(BaseModel):
@@ -166,6 +172,7 @@ class JobProgress(BaseModel):
     progress: float
     current_step: str
     message: Optional[str] = None
+    telemetry: Optional[Dict[str, Any]] = None
 
 
 class ClipResult(BaseModel):

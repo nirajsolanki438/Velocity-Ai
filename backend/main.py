@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 import weakref
 from pathlib import Path
-from typing import Dict, Optional, List, Literal
+from typing import Any, Dict, Optional, List, Literal
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -80,6 +80,10 @@ def _get_heavy_job_semaphore() -> asyncio.Semaphore:
 
 class ApprovedMomentsPayload(BaseModel):
     moments: List[Moment]
+
+
+class ParseMomentsTxtPayload(BaseModel):
+    raw_text: str
 
 
 class LoginPayload(BaseModel):
@@ -307,8 +311,14 @@ app.add_middleware(
 )
 
 
-def update_progress(job_id: str, progress: float, step: str, message: str = None):
-    """Update job progress and notify SSE subscribers (thread-safe)."""
+def update_progress(
+    job_id: str,
+    progress: float,
+    step: str,
+    message: str = None,
+    telemetry: Optional[Dict[str, Any]] = None,
+):
+    """Update job progress and telemetry, and notify SSE subscribers (thread-safe)."""
     should_persist = False
     with jobs_lock:
         if job_id not in jobs:
@@ -331,16 +341,47 @@ def update_progress(job_id: str, progress: float, step: str, message: str = None
             job.status = JobStatus.TRANSCRIBING
         elif step == "detecting_moments":
             job.status = JobStatus.DETECTING_MOMENTS
-        elif step == "assembling":
+        elif step in ("assembling", "fetching_sections"):
             job.status = JobStatus.ASSEMBLING_CLIPS
         job.updated_at = datetime.now()
+
+        merged = dict(job.telemetry or {})
+        if telemetry:
+            for k, v in telemetry.items():
+                if v is not None:
+                    merged[k] = v
+        merged["step"] = step
+        if message:
+            merged["detail"] = message
+            logs = list(merged.get("activity_log") or [])
+            # Avoid noisy byte-counter lines in the event timeline; keep meaningful state changes
+            clean_msg = message.strip()
+            is_noisy_tick = ("MB / " in clean_msg or "MB fetched" in clean_msg) and logs and logs[-1].get("step") == step
+            if not is_noisy_tick and (not logs or logs[-1].get("message") != clean_msg):
+                logs.append({
+                    "ts": job.updated_at.strftime("%H:%M:%S"),
+                    "step": step,
+                    "message": clean_msg,
+                })
+                if len(logs) > 8:
+                    logs = logs[-8:]
+                merged["activity_log"] = logs
+        # Clear active network speed cleanly once step moves past downloading/fetching
+        if step not in ("downloading", "fetching_sections") and (
+            not telemetry or "speed_bps" not in telemetry
+        ):
+            merged["speed_bps"] = 0.0
+            merged["active_downloads"] = 0
+        job.telemetry = merged
+
         subscribers = list(progress_subscribers.get(job_id, []))
         payload = JobProgress(
             job_id=job_id,
             status=job.status,
             progress=job.progress,
             current_step=step,
-            message=message
+            message=message,
+            telemetry=dict(merged),
         )
         if step == "assembling" and round(job.progress, 2) in (0.5, 0.7, 0.75, 0.95, 1.0):
             should_persist = True
@@ -429,6 +470,149 @@ async def process_job(job_id: str):
             if cancel_check():
                 raise RuntimeError("Job cancelled by user")
 
+            batch_paths = [
+                p for p in ([job.input.file_path] + list(getattr(job.input, "extra_file_paths", None) or []))
+                if p
+            ]
+            if job.input.source_type == VideoSourceType.LOCAL and len(batch_paths) > 1:
+                total_v = len(batch_paths)
+                failed_videos: List[str] = []
+                with jobs_lock:
+                    job.status = JobStatus.ASSEMBLING_CLIPS
+                    job.clips = []
+                    job.moments = []
+                    job.failed_clip_indices = []
+                    job.error = None
+                persist_job_records()
+
+                for v_idx, v_path in enumerate(batch_paths):
+                    while pause_check():
+                        if cancel_check():
+                            raise RuntimeError("Job cancelled by user")
+                        await asyncio.sleep(0.25)
+                    if cancel_check():
+                        raise RuntimeError("Job cancelled by user")
+
+                    v_name = Path(v_path).name
+                    base_pct = 0.04 + (v_idx / total_v) * 0.94
+                    span_pct = (1.0 / total_v) * 0.94
+
+                    def make_batch_cb(cur_idx: int, cur_name: str, b_pct: float, s_pct: float):
+                        def _cb(p: float, s: str, m: str = None, t: Optional[Dict[str, Any]] = None):
+                            scaled_p = b_pct + max(0.0, min(1.0, float(p))) * s_pct
+                            with jobs_lock:
+                                done_so_far = len(job.clips)
+                            tel = dict(t or {})
+                            tel["clips_done"] = done_so_far
+                            tel["clips_total"] = max(total_v, done_so_far + (total_v - cur_idx))
+                            tel["clips_count"] = done_so_far
+                            tel["batch_video_index"] = cur_idx + 1
+                            tel["batch_video_total"] = total_v
+                            step_name = "assembling" if s in ("downloading", "assembling", "fetching_sections") else s
+                            prefixed = f"Video {cur_idx + 1}/{total_v} ({cur_name}): {m or s}"
+                            update_progress(job_id, scaled_p, step_name, prefixed, telemetry=tel)
+                        return _cb
+
+                    cb_fn = make_batch_cb(v_idx, v_name, base_pct, span_pct)
+                    cb_fn(0.0, "assembling", "Starting...")
+                    try:
+                        v_info = await asyncio.to_thread(downloader.get_video_info, v_path)
+                        v_dur = float(v_info.get("duration") or 0.0)
+                        sub_input = job.input.model_copy(update={"file_path": v_path, "extra_file_paths": []})
+                        sub_job = job.model_copy(
+                            update={
+                                "source_video_path": v_path,
+                                "video_duration": v_dur,
+                                "input": sub_input,
+                                "moments": [],
+                                "clips": [],
+                                "failed_clip_indices": [],
+                            }
+                        )
+                        new_clips = await asyncio.to_thread(
+                            assembler.assemble_clips,
+                            sub_job,
+                            cb_fn,
+                            cancel_check,
+                            pause_check,
+                            f"v{v_idx + 1}_",
+                        )
+                        for m in sub_job.moments:
+                            m.source_file_path = v_path
+                        with jobs_lock:
+                            job.clips.extend(new_clips)
+                            if len(new_clips) == len(sub_job.moments):
+                                job.moments.extend(sub_job.moments)
+                            else:
+                                # Keep 1-to-1 alignment with rendered clips if subset succeeded
+                                kept_m = [
+                                    sub_job.moments[idx]
+                                    for idx in range(len(sub_job.moments))
+                                    if idx not in sub_job.failed_clip_indices
+                                ]
+                                job.moments.extend(kept_m[:len(new_clips)])
+                            total_rendered = len(job.clips)
+                            job.updated_at = datetime.now()
+                        persist_job_records()
+                        update_progress(
+                            job_id,
+                            base_pct + span_pct,
+                            "assembling",
+                            f"Completed Video {v_idx + 1}/{total_v}: {v_name} ({total_rendered} clips ready)",
+                            telemetry={
+                                "phase": "batch_rendering",
+                                "clips_done": total_rendered,
+                                "clips_total": max(total_v, total_rendered + (total_v - v_idx - 1)),
+                                "clips_count": total_rendered,
+                                "failed_count": len(failed_videos),
+                            },
+                        )
+                    except Exception as vid_exc:
+                        if cancel_check() or "cancelled" in str(vid_exc).lower():
+                            raise
+                        logger.warning(f"Batch video {v_idx + 1}/{total_v} ({v_name}) failed: {vid_exc}")
+                        failed_videos.append(f"{v_idx + 1} ({v_name})")
+                        with jobs_lock:
+                            job.failed_clip_indices.append(v_idx)
+                        update_progress(
+                            job_id,
+                            base_pct + span_pct,
+                            "assembling",
+                            f"Skipped Video {v_idx + 1}/{total_v} ({v_name}): {vid_exc}",
+                            telemetry={"failed_count": len(failed_videos)},
+                        )
+
+                with jobs_lock:
+                    total_rendered = len(job.clips)
+                    if not total_rendered:
+                        raise RuntimeError(f"All {total_v} videos failed to produce clips.")
+                    partial = bool(failed_videos)
+                    job.status = JobStatus.PARTIALLY_COMPLETED if partial else JobStatus.COMPLETED
+                    job.progress = 1.0
+                    job.current_step = job.status.value
+                    job.source_video_path = batch_paths[0]
+                    job.error = (
+                        f"Created {total_rendered} clips; failed video(s): {', '.join(failed_videos)}."
+                        if partial else None
+                    )
+                    job.updated_at = datetime.now()
+                    final_step = job.current_step
+                update_progress(
+                    job_id,
+                    1.0,
+                    final_step,
+                    f"Completed {total_rendered} clips across {total_v} videos",
+                    telemetry={
+                        "phase": "completed",
+                        "clips_done": total_rendered,
+                        "clips_total": total_rendered,
+                        "clips_count": total_rendered,
+                        "failed_count": len(failed_videos),
+                    },
+                )
+                persist_job_records()
+                return
+
             with jobs_lock:
                 job.status = JobStatus.DOWNLOADING
             persist_job_records()
@@ -437,7 +621,7 @@ async def process_job(job_id: str):
             source_path = await asyncio.to_thread(
                 downloader.download,
                 job,
-                lambda p, s, m: update_progress(job_id, p, s, m),
+                lambda p, s, m, t=None: update_progress(job_id, p, s, m, telemetry=t),
                 cancel_check,
                 pause_check,
             )
@@ -453,17 +637,52 @@ async def process_job(job_id: str):
                 job.video_duration = video_info.get('duration', 0)
             logger.info(f"Video duration: {job.video_duration:.1f}s")
 
+            if getattr(job.input.clip_config, "attach_gameplay_only", False):
+                clip_paths = await asyncio.to_thread(
+                    assembler.assemble_clips,
+                    job,
+                    lambda p, s, m, t=None: update_progress(job_id, p, s, m, telemetry=t),
+                    cancel_check,
+                    pause_check,
+                )
+                await _finalize_render_job(job_id, clip_paths)
+                return
+
             with jobs_lock:
                 job.status = JobStatus.TRANSCRIBING
             persist_job_records()
             update_progress(job_id, 0.1, "transcribing", "Starting transcription...")
+
+            transcribe_only_mode = bool(getattr(job.input.clip_config, "transcribe_only", False))
+            if transcribe_only_mode:
+                segs = await asyncio.to_thread(
+                    assembler.prepare_transcript_only,
+                    job,
+                    lambda p, s, m, t=None: update_progress(job_id, p, s, m, telemetry=t),
+                    cancel_check,
+                    pause_check,
+                )
+                with jobs_lock:
+                    job.status = JobStatus.AWAITING_TRANSCRIPT
+                    job.progress = 0.55
+                    job.current_step = "awaiting_transcript"
+                    job.updated_at = datetime.now()
+                update_progress(
+                    job_id,
+                    0.55,
+                    "awaiting_transcript",
+                    f"Transcript ready ({len(segs)} segments) — copy or import TXT clips",
+                    telemetry={"segments_found": len(segs), "speed_bps": 0.0, "active_downloads": 0},
+                )
+                persist_job_records()
+                return
 
             review_mode = bool(getattr(job.input.clip_config, "review_before_render", False))
             if review_mode:
                 moments = await asyncio.to_thread(
                     assembler.prepare_review,
                     job,
-                    lambda p, s, m: update_progress(job_id, p, s, m),
+                    lambda p, s, m, t=None: update_progress(job_id, p, s, m, telemetry=t),
                     cancel_check,
                     pause_check,
                 )
@@ -479,6 +698,7 @@ async def process_job(job_id: str):
                     0.72,
                     "awaiting_review",
                     f"Review {len(moments)} detected moments before rendering",
+                    telemetry={"clips_total": len(moments), "speed_bps": 0.0, "active_downloads": 0},
                 )
                 persist_job_records()
                 return
@@ -486,7 +706,7 @@ async def process_job(job_id: str):
             clip_paths = await asyncio.to_thread(
                 assembler.assemble_clips,
                 job,
-                lambda p, s, m: update_progress(job_id, p, s, m),
+                lambda p, s, m, t=None: update_progress(job_id, p, s, m, telemetry=t),
                 cancel_check,
                 pause_check,
             )
@@ -516,7 +736,7 @@ async def render_approved_task(job_id: str):
             clip_paths = await asyncio.to_thread(
                 assembler.render_approved_moments,
                 job,
-                lambda p, s, m: update_progress(job_id, p, s, m),
+                lambda p, s, m, t=None: update_progress(job_id, p, s, m, telemetry=t),
                 cancel_check,
                 pause_check,
             )
@@ -531,7 +751,9 @@ async def create_job(
     background_tasks: BackgroundTasks,
     source_type: VideoSourceType = Form(...),
     file: Optional[UploadFile] = File(None),
+    files: Optional[List[UploadFile]] = File(None),
     file_path: Optional[str] = Form(None),
+    file_paths_json: Optional[str] = Form(None),
     url: Optional[HttpUrl] = Form(None),
     min_duration: int = Form(15),
     max_duration: int = Form(45),
@@ -566,6 +788,7 @@ async def create_job(
     hook_theme: Literal["light", "dark"] = Form("light"),
     censor_profanity: bool = Form(True),
     review_before_render: bool = Form(False),
+    transcribe_only: bool = Form(False),
     normalize_audio: bool = Form(True),
     render_quality: Literal["fast", "high"] = Form("fast"),
     color_pop: bool = Form(False),
@@ -577,6 +800,7 @@ async def create_job(
     clip_range_start: Optional[float] = Form(None),
     clip_range_end: Optional[float] = Form(None),
     enable_custom_gameplay: bool = Form(False),
+    attach_gameplay_only: bool = Form(False),
     kick_full_frame_streamer: bool = Form(False),
     kick_streamer_overlay: Optional[str] = Form(None),
     gameplay_folder: Optional[str] = Form(None),
@@ -604,23 +828,62 @@ async def create_job(
     ):
         raise HTTPException(status_code=400, detail="End time must be greater than start time")
 
-    file_path_var = None
+    all_local_paths: List[str] = []
+    seen_local = set()
+
+    def _add_local_path(p: str):
+        norm = os.path.normpath(p)
+        if norm not in seen_local:
+            seen_local.add(norm)
+            all_local_paths.append(norm)
+
     if file:
         upload_dir = UPLOADS_DIR
         upload_dir.mkdir(parents=True, exist_ok=True)
         safe_name = Path((file.filename or "upload.mp4").replace("\\", "/")).name
-        file_path_var = str(upload_dir / f"{uuid.uuid4().hex}_{safe_name}")
-        with open(file_path_var, "wb") as f:
+        up_p = str(upload_dir / f"{uuid.uuid4().hex}_{safe_name}")
+        with open(up_p, "wb") as f:
             while True:
                 chunk = await file.read(1024 * 1024)
                 if not chunk:
                     break
                 f.write(chunk)
-        source_type = VideoSourceType.LOCAL
-    elif file_path:
+        _add_local_path(up_p)
+    if files:
+        upload_dir = UPLOADS_DIR
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        for up in files:
+            if not up or not up.filename:
+                continue
+            safe_name = Path(up.filename.replace("\\", "/")).name
+            up_p = str(upload_dir / f"{uuid.uuid4().hex}_{safe_name}")
+            with open(up_p, "wb") as f:
+                while True:
+                    chunk = await up.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            _add_local_path(up_p)
+    if file_path:
         if not os.path.isfile(file_path):
             raise HTTPException(status_code=400, detail=f"Local file not found: {file_path}")
-        file_path_var = file_path
+        _add_local_path(file_path)
+    if file_paths_json:
+        try:
+            raw_paths = json.loads(file_paths_json)
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="Invalid file_paths_json")
+        if isinstance(raw_paths, list):
+            for rp in raw_paths:
+                if not isinstance(rp, str) or not rp.strip():
+                    continue
+                if not os.path.isfile(rp):
+                    raise HTTPException(status_code=400, detail=f"Local file not found: {rp}")
+                _add_local_path(rp)
+
+    file_path_var = all_local_paths[0] if all_local_paths else None
+    extra_file_paths = all_local_paths[1:] if len(all_local_paths) > 1 else []
+    if all_local_paths:
         source_type = VideoSourceType.LOCAL
     elif not url:
         raise HTTPException(status_code=400, detail="Provide either a video file, local file_path, or URL")
@@ -653,7 +916,17 @@ async def create_job(
                     gf.write(chunk)
             parsed_gp_paths.append(str(gp_dest))
 
-    if enable_custom_gameplay:
+    if attach_gameplay_only:
+        enable_custom_gameplay = True
+        layout_mode = LayoutMode.SPLIT_50
+        enable_facecam = False
+        enable_hook_banner = False
+        enable_subtitles = False
+        enable_captions = False
+        transcribe_only = False
+        review_before_render = False
+        kick_full_frame_streamer = True
+    elif enable_custom_gameplay:
         layout_mode = LayoutMode.SPLIT_50
         enable_facecam = True
 
@@ -721,6 +994,7 @@ async def create_job(
         hook_theme=hook_theme,
         censor_profanity=censor_profanity,
         review_before_render=review_before_render,
+        transcribe_only=transcribe_only,
         normalize_audio=normalize_audio,
         render_quality=render_quality,
         color_pop=color_pop,
@@ -732,6 +1006,7 @@ async def create_job(
         clip_range_start=clip_range_start,
         clip_range_end=clip_range_end,
         enable_custom_gameplay=enable_custom_gameplay,
+        attach_gameplay_only=attach_gameplay_only,
         kick_full_frame_streamer=kick_full_frame_streamer,
         kick_streamer_overlay=resolved_kick_overlay,
         gameplay_folder=gameplay_folder.strip() if gameplay_folder and gameplay_folder.strip() else None,
@@ -748,6 +1023,7 @@ async def create_job(
     video_input = VideoInput(
         source_type=source_type,
         file_path=file_path_var,
+        extra_file_paths=extra_file_paths,
         url=url,
         clip_config=clip_config
     )
@@ -790,6 +1066,7 @@ async def job_progress(job_id: str):
     progress_subscribers.setdefault(job_id, []).append(queue)
 
     terminal_statuses = {
+        JobStatus.AWAITING_TRANSCRIPT,
         JobStatus.AWAITING_REVIEW,
         JobStatus.COMPLETED,
         JobStatus.PARTIALLY_COMPLETED,
@@ -809,7 +1086,8 @@ async def job_progress(job_id: str):
                     status=job.status,
                     progress=job.progress,
                     current_step=job.current_step,
-                    message=job.error,
+                    message=job.error or (job.telemetry or {}).get("detail"),
+                    telemetry=dict(job.telemetry) if job.telemetry else None,
                 )
             yield f"data: {initial.model_dump_json()}\n\n"
             if initial.status in terminal_statuses:
@@ -831,12 +1109,22 @@ async def job_progress(job_id: str):
 
 
 def _export_single_clip_to_dir(clip_path: str, dest_dir: Path) -> str:
-    """Move a staged preview clip into dest_dir (or copy if already exported elsewhere)."""
+    """Move a staged preview clip into dest_dir safely (never crashing if preview stream still holds a lock)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     src = Path(clip_path)
     dst = dest_dir / src.name
     if _is_staged_clip(clip_path):
-        shutil.move(str(src), str(dst))
+        try:
+            if dst.exists() and dst.resolve() != src.resolve():
+                os.remove(str(dst))
+            os.rename(str(src), str(dst))
+        except OSError:
+            if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(str(src), str(dst))
+            try:
+                os.unlink(str(src))
+            except OSError:
+                logger.debug("Deferred cleanup for locked staged preview clip: %s", src)
         try:
             if src.parent.is_dir() and not any(src.parent.iterdir()):
                 src.parent.rmdir()
@@ -872,10 +1160,6 @@ async def save_all_clips_to_folder(
         clip_paths = list(job.clips)
         default_dir = _resolve_job_export_dir(job)
 
-    valid_paths = [p for p in clip_paths if p and os.path.isfile(p)]
-    if not valid_paths:
-        raise HTTPException(status_code=404, detail="No clips found for this job")
-
     dest_dir = (
         Path(target_dir.strip())
         if target_dir and target_dir.strip()
@@ -888,19 +1172,36 @@ async def save_all_clips_to_folder(
 
     saved_files: List[str] = []
     updated_paths = list(clip_paths)
+    failed_exports: List[str] = []
     for idx, src_str in enumerate(clip_paths):
-        if not src_str or not os.path.isfile(src_str):
+        if not src_str:
             continue
-        exported_path = _export_single_clip_to_dir(src_str, dest_dir)
-        saved_files.append(exported_path)
-        if _is_staged_clip(src_str):
-            updated_paths[idx] = exported_path
+        if not os.path.isfile(src_str):
+            candidate = dest_dir / Path(src_str).name
+            if candidate.is_file():
+                updated_paths[idx] = str(candidate)
+                saved_files.append(str(candidate))
+            continue
+        try:
+            exported_path = _export_single_clip_to_dir(src_str, dest_dir)
+            saved_files.append(exported_path)
+            if _is_staged_clip(src_str):
+                updated_paths[idx] = exported_path
+        except Exception as exc:
+            logger.warning("Failed to export clip %s: %s", src_str, exc)
+            failed_exports.append(f"#{idx + 1}: {exc}")
 
     with jobs_lock:
         if job_id in jobs:
             jobs[job_id].clips = updated_paths
             jobs[job_id].updated_at = datetime.now()
     persist_job_records()
+
+    if not saved_files:
+        detail = f"Failed to export clips to '{dest_dir}'"
+        if failed_exports:
+            detail += f": {failed_exports[0]}"
+        raise HTTPException(status_code=500 if failed_exports else 404, detail=detail)
 
     return {
         "saved_dir": str(dest_dir),
@@ -924,14 +1225,29 @@ async def download_single_clip(
         clip_path = job.clips[clip_index]
         default_dir = _resolve_job_export_dir(job)
 
-    if not clip_path or not os.path.isfile(clip_path):
-        raise HTTPException(status_code=404, detail="Clip file not found")
-
     dest_dir = (
         Path(target_dir.strip())
         if target_dir and target_dir.strip()
         else default_dir
     )
+    if not clip_path or not os.path.isfile(clip_path):
+        candidate = dest_dir / Path(clip_path).name if clip_path else None
+        if candidate and candidate.is_file():
+            with jobs_lock:
+                if job_id in jobs and clip_index < len(jobs[job_id].clips):
+                    jobs[job_id].clips[clip_index] = str(candidate)
+                    updated_clips = list(jobs[job_id].clips)
+                else:
+                    updated_clips = []
+            persist_job_records()
+            return {
+                "clip_index": clip_index,
+                "path": str(candidate),
+                "saved_dir": str(dest_dir),
+                "clips": updated_clips,
+                "already_exported": True,
+            }
+        raise HTTPException(status_code=404, detail="Clip file not found")
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1145,11 +1461,80 @@ async def resume_job(job_id: str):
     return {"message": "resumed", "job_id": job_id, "status": restored}
 
 
+def _load_job_transcript_segments(job: ClipJob) -> List[Dict[str, Any]]:
+    t_path = Path(job.transcript_path) if job.transcript_path else (assembler.temp_dir / f"{job.id}_transcript.json")
+    if t_path.is_file():
+        try:
+            return assembler.transcriber.load_transcript(str(t_path))
+        except Exception:
+            pass
+    if job.source_video_path:
+        src_key = assembler._source_cache_key(job, job.source_video_path)
+        if src_key:
+            cached = assembler.cache.load_transcript(f"{src_key}_fg2")
+            if isinstance(cached, list):
+                return cached
+    return []
+
+
+@app.get("/api/jobs/{job_id}/transcript")
+async def get_job_transcript(job_id: str):
+    """Return Notepad-formatted timestamped transcript for copy/download."""
+    with jobs_lock:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail="Job not found")
+        job = jobs[job_id]
+    segs = _load_job_transcript_segments(job)
+    src_lbl = str(job.input.url or job.input.file_path or job.id)
+    cfg = job.input.clip_config
+    req_count = int(cfg.target_count or 10)
+    min_dur = int(cfg.min_duration or 15)
+    max_dur = int(cfg.max_duration or 45)
+    formatted = ClipAssembler.format_transcript_txt(
+        segs,
+        source_label=src_lbl,
+        target_count=req_count,
+        min_duration=min_dur,
+        max_duration=max_dur,
+    )
+    return {
+        "job_id": job.id,
+        "segment_count": len(segs),
+        "target_count": req_count,
+        "min_duration": min_dur,
+        "max_duration": max_dur,
+        "text": formatted,
+        "video_duration": job.video_duration,
+    }
+
+
+@app.post("/api/jobs/{job_id}/parse-moments-txt")
+async def parse_job_moments_txt(job_id: str, payload: ParseMomentsTxtPayload):
+    """Parse VIDEO N / Timestamp / Caption TXT blocks for preview & editing before rendering."""
+    with jobs_lock:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail="Job not found")
+        job = jobs[job_id]
+    segs = _load_job_transcript_segments(job)
+    dur = float(job.video_duration or 0.0)
+    parsed_moments, errors = ClipAssembler.parse_moments_txt(
+        payload.raw_text,
+        transcript=segs,
+        video_duration=dur,
+    )
+    return {
+        "job_id": job.id,
+        "moments": [m.model_dump() for m in parsed_moments],
+        "errors": errors,
+        "count": len(parsed_moments),
+    }
+
+
 @app.post("/api/jobs/{job_id}/render-approved")
 async def render_approved_moments_route(
     job_id: str, payload: ApprovedMomentsPayload, background_tasks: BackgroundTasks
 ):
-    """Render only user-reviewed/selected moments for an AWAITING_REVIEW job."""
+    """Render only user-reviewed/selected or TXT-imported moments."""
     try:
         await asyncio.to_thread(auth_client.require_active_access)
     except PermissionError as exc:
@@ -1165,6 +1550,10 @@ async def render_approved_moments_route(
         if job.status in ACTIVE_JOB_STATUSES:
             raise HTTPException(status_code=409, detail="Job is already running")
         cancelled_jobs.discard(job_id)
+        if job.status == JobStatus.AWAITING_TRANSCRIPT and any(
+            (m.hook_text or "").strip() for m in payload.moments
+        ):
+            job.input.clip_config.enable_hook_banner = True
         job.moments = list(payload.moments)
         job.clips = []
         job.failed_clip_indices = []

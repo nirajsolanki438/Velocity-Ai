@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 
 from backend.models.schemas import Moment
 from backend.paths import FFMPEG_PATH
+from backend.services.media_cache import ensure_ollama_running
 
 logger = logging.getLogger(__name__)
 
@@ -22,25 +23,30 @@ class MomentDetector:
         self._check_ollama()
 
     def _check_ollama(self):
-        """Verify Ollama is running and model is available."""
-        try:
-            req = urllib.request.Request(f"{self.ollama_url}/api/tags")
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode('utf-8'))
-                    models = data.get('models', [])
-                    model_names = [m['name'] for m in models]
-                    if self.model not in model_names and not any(m.startswith(self.model) for m in model_names):
-                        self._ollama_unavailable = True
-                        logger.warning(f"Model {self.model} not found. Available: {model_names}")
+        """Verify Ollama is running and model is available (auto-starting local Ollama if stopped)."""
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(f"{self.ollama_url}/api/tags")
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode('utf-8'))
+                        models = data.get('models', [])
+                        model_names = [m['name'] for m in models]
+                        if self.model not in model_names and not any(m.startswith(self.model) for m in model_names):
+                            self._ollama_unavailable = True
+                            logger.warning(f"Model {self.model} not found. Available: {model_names}")
+                        else:
+                            self._ollama_unavailable = False
+                            logger.info(f"Ollama ready with model: {self.model}")
                     else:
-                        logger.info(f"Ollama ready with model: {self.model}")
-                else:
-                    self._ollama_unavailable = True
-                    logger.warning("Ollama not responding")
-        except Exception as e:
-            self._ollama_unavailable = True
-            logger.warning(f"Ollama check failed: {e}. Will use rule-based fallback.")
+                        self._ollama_unavailable = True
+                        logger.warning("Ollama not responding")
+                    return
+            except Exception as e:
+                if attempt == 0 and ensure_ollama_running(self.ollama_url):
+                    continue
+                self._ollama_unavailable = True
+                logger.warning(f"Ollama check failed: {e}. Will use rule-based fallback.")
 
     def detect_moments(
         self,
@@ -55,6 +61,7 @@ class MomentDetector:
         scan_end: Optional[float] = None,
         audio_peaks: Optional[List[float]] = None,
         known_participants: Optional[List[str]] = None,
+        heatmap: Optional[List[Dict]] = None,
     ) -> List[Moment]:
         """Detect interesting moments using rule-based signals, audio loudness spikes, + Ollama."""
         while pause_check and pause_check():
@@ -88,6 +95,7 @@ class MomentDetector:
             audio_peaks=resolved_peaks,
             scan_start=float(scan_start or 0.0),
             scan_end=scan_end,
+            heatmap=heatmap,
         )
 
         if not candidates:
@@ -189,8 +197,10 @@ class MomentDetector:
                 if abs_t - last_t >= 12.0:
                     clustered.append(abs_t)
                     last_t = abs_t
-            logger.info("Detected %d audio loudness spikes for hype/scream boosting", len(clustered))
-            return clustered[:30]
+            scanned_sec = len(rms)
+            peak_cap = max(30, min(90, int(max(1.0, scanned_sec / 3600.0) * 18)))
+            logger.info("Detected %d audio loudness spikes for hype/scream boosting", len(clustered[:peak_cap]))
+            return clustered[:peak_cap]
         except Exception as exc:
             logger.debug("Audio peak scan skipped: %s", exc)
             return []
@@ -203,6 +213,7 @@ class MomentDetector:
         audio_peaks: Optional[List[float]] = None,
         scan_start: float = 0.0,
         scan_end: Optional[float] = None,
+        heatmap: Optional[List[Dict]] = None,
     ) -> List[Dict]:
         """Rule-based candidate detection with audio loudness peak boosting & silent scream capture."""
         candidates = []
@@ -215,6 +226,15 @@ class MomentDetector:
         max_dur = float(getattr(config, 'max_duration', 45) if config else 45)
         target_count = int(getattr(config, 'target_count', 10) if config else 10)
         peaks = list(audio_peaks or [])
+        hm_peaks = [
+            (
+                float(h.get('start', h.get('start_time', 0)) or 0),
+                float(h.get('end', h.get('end_time', 0)) or 0),
+                float(h.get('value', 0) or 0),
+            )
+            for h in (heatmap or [])
+            if isinstance(h, dict) and float(h.get('value', 0) or 0) >= 0.50
+        ]
 
         keywords = {
             'funny': [
@@ -240,23 +260,50 @@ class MomentDetector:
         raw_focus = (getattr(config, 'topic_focus', None) or '') if config else ''
         focus_terms = [t.strip().lower() for t in re.split(r'[,;]+', raw_focus) if t.strip()]
 
+        tr_list = list(transcript or [])
         prev_end = -999.0
-        for seg in transcript or []:
+        prev_spk = "UNKNOWN"
+        for idx_s, seg in enumerate(tr_list):
             score = 0.0
             reasons = []
             raw_text = str(seg.get('text', '') or '')
             text = raw_text.lower()
             words = seg.get('words', []) or []
             start = float(seg.get('start', 0) or 0)
+            end = float(seg.get('end', start) or start)
+            duration = max(0.0, end - start)
+            cur_spk = str(seg.get('speaker_id') or 'UNKNOWN').strip() or 'UNKNOWN'
+
             if focus_terms and any(term in text for term in focus_terms):
                 score += 0.3
                 reasons.append('topic_focus')
 
-            if peaks and any((start - 4.0) <= pt <= (float(seg.get('end', start) or start) + 4.0) for pt in peaks):
+            if peaks and any((start - 4.0) <= pt <= (end + 4.0) for pt in peaks):
                 score += 0.32
                 reasons.append('audio_peak')
-            end = float(seg.get('end', start) or start)
-            duration = max(0.0, end - start)
+
+            if hm_peaks and any((start - 3.0) <= h_e and (end + 3.0) >= h_s for h_s, h_e, _ in hm_peaks):
+                score += 0.35
+                reasons.append('viewer_heatmap')
+
+            # Rapid cross-talk / speaker banter exchange
+            if (
+                prev_end >= 0.0
+                and 0.0 <= (start - prev_end) <= 2.5
+                and cur_spk != "UNKNOWN"
+                and prev_spk != "UNKNOWN"
+                and cur_spk != prev_spk
+            ):
+                score += 0.16
+                reasons.append('speaker_banter')
+
+            # Shock silence: abrupt stunned pause right after a punchy question/exclamation
+            if idx_s + 1 < len(tr_list):
+                nxt_start = float(tr_list[idx_s + 1].get('start', end) or end)
+                pause_gap = nxt_start - end
+                if 2.5 <= pause_gap <= 6.5 and ('?' in raw_text or '!' in raw_text) and len(raw_text.split()) >= 4:
+                    score += 0.14
+                    reasons.append('shock_pause')
 
             matched_cats = set()
             for category, kws in keywords.items():
@@ -293,6 +340,8 @@ class MomentDetector:
                     score += 0.1
                     reasons.append('speech_burst')
             prev_end = max(prev_end, end)
+            if cur_spk != "UNKNOWN":
+                prev_spk = cur_spk
 
             if 6 <= duration <= 40:
                 score += 0.06
@@ -314,6 +363,29 @@ class MomentDetector:
         merge_span = min(max_dur, max(min_dur + 6.0, min_dur + (max_dur - min_dur) * 0.45))
         merged = self._merge_candidates(candidates, gap_threshold=4.5, max_span=merge_span)
 
+        # Inject high viewer-replay heatmap windows missed by speech keywords
+        if hm_peaks:
+            win_len = min(max_dur, max(min_dur + 4.0, min_dur + (max_dur - min_dur) * 0.35))
+            for h_s, h_e, h_val in sorted(hm_peaks, key=lambda x: x[2], reverse=True)[:15]:
+                h_mid = (h_s + h_e) * 0.5
+                if not any((c['start'] - 6.0) <= h_mid <= (c['end'] + 6.0) for c in merged):
+                    p_s = max(eff_start, h_mid - win_len * 0.45)
+                    p_e = min(eff_end if eff_end > 0 else p_s + win_len, p_s + win_len)
+                    if eff_end > 0 and (p_e - p_s) < min_dur:
+                        p_s = max(eff_start, p_e - min_dur)
+                    nearby_txt = " ".join(
+                        str(seg.get('text', '') or '').strip()
+                        for seg in tr_list
+                        if seg.get('end', 0) >= p_s and seg.get('start', 0) <= p_e
+                    ).strip()
+                    merged.append({
+                        'start': p_s,
+                        'end': p_e,
+                        'text': nearby_txt or 'High viewer replay spike moment!',
+                        'score': min(0.92, round(0.55 + h_val * 0.35, 3)),
+                        'reasons': ['viewer_heatmap'],
+                    })
+
         # Inject pure audio-scream / high-reaction peaks missed by speech-only rules
         if peaks:
             win_len = min(max_dur, max(min_dur + 3.0, min_dur + (max_dur - min_dur) * 0.30))
@@ -325,7 +397,7 @@ class MomentDetector:
                         p_s = max(eff_start, p_e - min_dur)
                     nearby_txt = " ".join(
                         str(seg.get('text', '') or '').strip()
-                        for seg in (transcript or [])
+                        for seg in tr_list
                         if seg.get('end', 0) >= p_s and seg.get('start', 0) <= p_e
                     ).strip()
                     merged.append({
@@ -336,10 +408,28 @@ class MomentDetector:
                         'reasons': ['audio_peak', 'scream_reaction'],
                     })
 
+        # Add overlapping dialogue arcs so normal-tone jokes & banter without keywords still reach AI scoring
+        if len(tr_list) >= 6:
+            dlg_win = min(max_dur, max(min_dur + 4.0, (min_dur + max_dur) * 0.55))
+            dlg_candidates = self._build_overlapping_dialogue_windows(tr_list, dlg_win, stride=max(10.0, dlg_win * 0.5))
+            existing_ranges = [(c['start'], c['end']) for c in merged]
+            added_dlg = 0
+            for d_win in sorted(dlg_candidates, key=lambda x: x['score'], reverse=True):
+                if added_dlg >= max(target_count, 8):
+                    break
+                overlaps = any(
+                    max(0.0, min(d_win['end'], e) - max(d_win['start'], s)) > 6.0
+                    for s, e in existing_ranges
+                )
+                if not overlaps:
+                    merged.append(d_win)
+                    existing_ranges.append((d_win['start'], d_win['end']))
+                    added_dlg += 1
+
         # Fallback: if too few rule hits, build sliding speech windows so valid VODs still produce clips
-        if len(merged) < min(target_count, 3) and transcript:
+        if len(merged) < min(target_count, 3) and tr_list:
             window_target = min(max_dur, max(min_dur, (min_dur + max_dur) * 0.6))
-            windows = self._build_speech_windows(transcript, window_target)
+            windows = self._build_speech_windows(tr_list, window_target)
             existing_ranges = [(c['start'], c['end']) for c in merged]
             for win in windows:
                 overlaps = any(
@@ -413,6 +503,50 @@ class MomentDetector:
                 'score': 0.35,
                 'reasons': ['speech_window'],
             })
+        return windows
+
+    @staticmethod
+    def _build_overlapping_dialogue_windows(
+        transcript: List[Dict],
+        window_len: float,
+        stride: float = 14.0,
+    ) -> List[Dict]:
+        """Build overlapping dialogue arcs for normal-volume jokes/banter lacking loud keywords."""
+        clean_segs = [
+            seg for seg in (transcript or [])
+            if str(seg.get('text', '') or '').strip()
+        ]
+        if not clean_segs:
+            return []
+        min_t = float(clean_segs[0].get('start', 0) or 0)
+        max_t = float(clean_segs[-1].get('end', min_t) or min_t)
+        windows: List[Dict] = []
+        t = min_t
+        while t < max_t - 6.0:
+            w_end = t + window_len
+            segs_in = [
+                s for s in clean_segs
+                if float(s.get('end', 0) or 0) > t and float(s.get('start', 0) or 0) < w_end
+            ]
+            if len(segs_in) >= 2:
+                txt = ' '.join(str(s.get('text', '') or '').strip() for s in segs_in)
+                words_cnt = len(txt.split())
+                if words_cnt >= 18:
+                    q_ex = txt.count('?') + txt.count('!')
+                    speakers = {
+                        str(s.get('speaker_id') or '').strip()
+                        for s in segs_in
+                        if str(s.get('speaker_id') or '').strip() not in ('', 'UNKNOWN')
+                    }
+                    dlg_score = 0.34 + min(0.14, words_cnt / 450.0) + min(0.12, q_ex * 0.03) + (0.08 if len(speakers) >= 2 else 0.0)
+                    windows.append({
+                        'start': float(segs_in[0].get('start', t) or t),
+                        'end': min(w_end, float(segs_in[-1].get('end', w_end) or w_end)),
+                        'text': txt,
+                        'score': round(min(0.66, dlg_score), 3),
+                        'reasons': ['dialogue_arc'] + (['multi_speaker'] if len(speakers) >= 2 else []),
+                    })
+            t += stride
         return windows
 
     def _merge_candidates(
@@ -605,7 +739,7 @@ SCORING RUBRIC for entertainment_value (integer 1-10):
 - 8-10: Genuinely funny jokes, wild rage, loud screams, insane clutches, fails, or shocking twists.
 - 5-7: Moderately entertaining banter or decent gameplay moment.
 - 1-4: Boring walking around, menu reading, calm small talk, or routine narration (NEVER inflate boring segments!).
-Set clip_start/clip_end strictly to the real natural start and payoff end ({int(min_dur)}-{int(max_dur)}s total): keep quick jokes/reactions tight ({int(min_dur)}-{short_dur + 7}s), and only use {mid_dur}-{int(max_dur)}s when the setup genuinely needs it. Keep description under 7 words.{focus_line}
+Set clip_start/clip_end strictly to the real natural start and payoff end ({int(min_dur)}-{int(max_dur)}s total): keep quick jokes/reactions tight ({int(min_dur)}-{short_dur + 7}s), and only use {mid_dur}-{int(max_dur)}s when the setup genuinely needs it. Keep description under 7 words and name the SPECIFIC joke, topic, discovery, or action (NEVER generic placeholders like 'Clutch moment', 'Surprise in-game event', or 'Bro reaction').{focus_line}
 
 {joined}
 

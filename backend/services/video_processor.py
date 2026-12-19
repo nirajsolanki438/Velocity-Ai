@@ -255,6 +255,287 @@ class VideoProcessor:
         finally:
             cap.release()
 
+    def _sample_bgr_frames(
+        self,
+        source_path: str,
+        start: float,
+        duration: float,
+        src_w: int,
+        src_h: int,
+    ) -> List[Any]:
+        """Sample evenly spaced full-resolution BGR frames for static overlay analysis."""
+        if src_w < 64 or src_h < 64 or duration <= 0.2:
+            return []
+        try:
+            import cv2
+        except Exception:
+            return []
+        cap = cv2.VideoCapture(source_path)
+        if not cap.isOpened():
+            return []
+        bgr_frames = []
+        try:
+            for fraction in (0.10, 0.24, 0.40, 0.56, 0.72, 0.88):
+                ts_ms = max(0.0, (float(start) + float(duration) * fraction) * 1000.0)
+                cap.set(cv2.CAP_PROP_POS_MSEC, ts_ms)
+                ret, frame = cap.read()
+                if ret and frame is not None and frame.shape[0] == src_h and frame.shape[1] == src_w:
+                    bgr_frames.append(frame)
+        except Exception:
+            return []
+        finally:
+            cap.release()
+        return bgr_frames
+
+    def _detect_portrait_seam_and_caption_mask(
+        self,
+        bgr_frames: List[Any],
+        src_w: int,
+        src_h: int,
+        temp_dir: Path,
+        logo_boxes: Optional[List[Dict[str, int]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Detect horizontal split seam / KICK bar in portrait inputs and any rounded caption card (straddling or below)."""
+        if src_h <= src_w or len(bgr_frames) < 4:
+            return None
+        try:
+            import cv2
+            import numpy as np
+            import uuid
+
+            mid_banners = [
+                b for b in (logo_boxes or [])
+                if b.get("is_banner") and int(src_h * 0.30) <= b.get("raw_y", 0) <= int(src_h * 0.78)
+            ]
+            banner_top: Optional[int] = min(int(b["raw_y"]) for b in mid_banners) if mid_banners else None
+            banner_bot: Optional[int] = (
+                max(int(b["raw_y"]) + int(b.get("raw_h", 0)) for b in mid_banners)
+                if mid_banners else None
+            )
+
+            grays = [cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32) for fr in bgr_frames]
+            side_w = max(24, min(96, int(src_w * 0.08)))
+            y_lo = int(src_h * 0.34)
+            y_hi = int(src_h * 0.64)
+            seam_y: Optional[int] = None
+            if y_hi > y_lo + 10:
+                diffs = np.zeros(y_hi - y_lo, dtype=np.float32)
+                for g in grays:
+                    left_right = np.concatenate([g[:, :side_w], g[:, -side_w:]], axis=1)
+                    band_diff = np.abs(left_right[y_lo + 1:y_hi + 1] - left_right[y_lo:y_hi]).mean(axis=1)
+                    diffs += band_diff
+                diffs /= float(len(grays))
+                # If a KICK banner exists, prefer sharp edges strictly at or above banner_top so we never snap below KICK
+                search_hi = min(y_hi, banner_top) - y_lo if banner_top is not None else len(diffs)
+                if search_hi >= 8:
+                    sub_diffs = diffs[:search_hi]
+                    best_idx = int(np.argmax(sub_diffs))
+                    cand_y = y_lo + best_idx + 1
+                    med_diff = float(np.median(diffs))
+                    if float(sub_diffs[best_idx]) >= max(10.0, med_diff * 2.1):
+                        seam_y = cand_y
+
+            if banner_top is not None:
+                # Only keep an edge seam strictly above banner_top if it is clearly separate (e.g. y=960 vs KICK at y=1116)
+                if seam_y is None or seam_y >= banner_top - int(src_h * 0.03):
+                    seam_y = max(2, banner_top)
+            elif seam_y is None:
+                seam_y = src_h // 2
+
+            # Search for persistent rounded white caption card:
+            # Either straddling seam_y (Type 1) OR floating below KICK banner (Type 2)
+            win_y0 = max(0, seam_y - int(src_h * 0.14))
+            ref_bot = banner_bot if banner_bot is not None else seam_y
+            win_y1 = min(src_h, max(seam_y, ref_bot) + int(src_h * 0.24))
+            min_hits = max(3, int(len(bgr_frames) * 0.75))
+
+            white_hits = np.zeros((win_y1 - win_y0, src_w), dtype=np.uint8)
+            for fr in bgr_frames:
+                sub = fr[win_y0:win_y1]
+                hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+                wmask = (hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 220)
+                white_hits += wmask.astype(np.uint8)
+
+            card_mask = ((white_hits >= min_hits).astype(np.uint8)) * 255
+            contours, _ = cv2.findContours(card_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best_card = None
+            best_area = 0
+            for cnt in contours:
+                x, y_rel, w, h = cv2.boundingRect(cnt)
+                y0 = win_y0 + y_rel
+                cx = (x + w * 0.5) / float(src_w)
+                if not (0.28 <= cx <= 0.72):
+                    continue
+                if w < int(src_w * 0.30) or w > int(src_w * 0.94):
+                    continue
+                if h < 20 or h > int(src_h * 0.24):
+                    continue
+
+                is_overhang = (y0 <= seam_y + 10) and ((y0 + h) >= seam_y + 6) and ((y0 + h - seam_y) <= int(src_h * 0.22))
+                is_below_banner = (y0 >= (banner_bot - 6 if banner_bot is not None else seam_y - 2)) and ((y0 + h) <= win_y1)
+                if not is_overhang and not is_below_banner:
+                    continue
+
+                area = w * h
+                filled_roi = np.zeros((h, w), dtype=np.uint8)
+                shifted = cnt.copy()
+                shifted[:, :, 0] -= x
+                shifted[:, :, 1] -= y_rel
+                cv2.drawContours(filled_roi, [shifted], -1, 255, -1)
+                solidity = float(np.count_nonzero(filled_roi)) / float(max(1, area))
+                if solidity < 0.76:
+                    continue
+                if area > best_area:
+                    best_area = area
+                    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+                    if is_overhang:
+                        rel_cut_y = max(0, seam_y - y0)
+                        over_mask = filled_roi[rel_cut_y:, :].copy()
+                        if over_mask.shape[0] >= 6 and over_mask.shape[1] >= 20:
+                            over_mask = cv2.erode(over_mask, erode_k, iterations=1)
+                            over_mask[0, :] = filled_roi[rel_cut_y, :]
+                            ys, xs = np.where(over_mask > 0)
+                            if len(ys) > 0:
+                                mx0, mx1 = int(xs.min()), int(xs.max()) + 1
+                                my1 = int(ys.max()) + 1
+                                tight = over_mask[:my1, mx0:mx1]
+                                mask_file = temp_dir / f"cap_mask_{uuid.uuid4().hex[:8]}.png"
+                                cv2.imwrite(str(mask_file), tight)
+                                best_card = {
+                                    "seam_y": seam_y,
+                                    "cap_x": x + mx0,
+                                    "cap_y": seam_y,
+                                    "cap_w": int(tight.shape[1]),
+                                    "cap_h": int(tight.shape[0]),
+                                    "overlay_gap_px": 0,
+                                    "mask_path": str(mask_file),
+                                }
+                    else:
+                        full_mask = cv2.erode(filled_roi, erode_k, iterations=1)
+                        ys, xs = np.where(full_mask > 0)
+                        if len(ys) > 0:
+                            mx0, mx1 = int(xs.min()), int(xs.max()) + 1
+                            my0, my1 = int(ys.min()), int(ys.max()) + 1
+                            tight = full_mask[my0:my1, mx0:mx1]
+                            mask_file = temp_dir / f"cap_mask_{uuid.uuid4().hex[:8]}.png"
+                            cv2.imwrite(str(mask_file), tight)
+                            best_card = {
+                                "seam_y": seam_y,
+                                "cap_x": x + mx0,
+                                "cap_y": y0 + my0,
+                                "cap_w": int(tight.shape[1]),
+                                "cap_h": int(tight.shape[0]),
+                                "overlay_gap_px": max(14, int(y0 + my0 - (banner_bot or seam_y))),
+                                "mask_path": str(mask_file),
+                            }
+
+            if best_card:
+                logger.info("Detected portrait split seam y=%d + caption card: %s", seam_y, best_card)
+                return best_card
+            logger.info("Detected portrait split seam y=%d (no static caption card)", seam_y)
+            return {"seam_y": seam_y}
+        except Exception as exc:
+            logger.debug("Portrait seam analysis skipped: %s", exc)
+            return None
+
+    def _detect_kick_logo_boxes(
+        self,
+        source_path: str,
+        start: float,
+        duration: float,
+        src_w: int,
+        src_h: int,
+        bgr_frames: Optional[List[Any]] = None,
+    ) -> List[Dict[str, int]]:
+        """Detect static Kick neon-green corner badges or KICK streamer banners across frames."""
+        frames = bgr_frames if bgr_frames is not None else self._sample_bgr_frames(source_path, start, duration, src_w, src_h)
+        if len(frames) < 4:
+            return []
+        try:
+            import cv2
+            import numpy as np
+        except Exception:
+            return []
+        bgr_frames = frames
+
+        try:
+            hit_counts = np.zeros((src_h, src_w), dtype=np.uint8)
+            gray_stack = []
+            for fr in bgr_frames:
+                hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
+                # Kick signature neon green (#53FC18): H ~36..70, high S & V
+                mask = (
+                    (hsv[:, :, 0] >= 36)
+                    & (hsv[:, :, 0] <= 70)
+                    & (hsv[:, :, 1] >= 165)
+                    & (hsv[:, :, 2] >= 170)
+                )
+                hit_counts += mask.astype(np.uint8)
+                gray_stack.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+
+            min_hits = max(3, int(len(bgr_frames) * 0.75))
+            persistent = ((hit_counts >= min_hits).astype(np.uint8)) * 255
+            if int(np.count_nonzero(persistent)) < 180:
+                return []
+
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+            merged = cv2.dilate(persistent, kernel, iterations=2)
+            num_labels, _, stats, _ = cv2.connectedComponentsWithStats(merged)
+
+            boxes: List[Dict[str, int]] = []
+            for lbl in range(1, num_labels):
+                x, y, w, h, _ = [int(v) for v in stats[lbl]]
+                if w < 14 or h < 14 or (w * h) < 260:
+                    continue
+                if w > int(src_w * 0.45) or h > int(src_h * 0.22):
+                    continue
+                cx = (x + w * 0.5) / float(src_w)
+                cy = (y + h * 0.5) / float(src_h)
+                in_corner = (cy <= 0.28 or cy >= 0.72) and (cx <= 0.30 or cx >= 0.70)
+
+                # Also check static black horizontal KICK banner strip (e.g. KICK | KICK.COM/...)
+                # Note: top of green "KICK" letters often sits ~20-30px higher than the black pill bar,
+                # so test row-wise dark coverage inside the lower half + slightly below the green letters.
+                is_dark_banner = False
+                if x <= int(src_w * 0.16) and h <= int(src_h * 0.16) and w <= int(src_w * 0.38):
+                    band_y0 = max(0, y + int(h * 0.30))
+                    band_y1 = min(src_h, y + h + max(6, int(h * 0.25)))
+                    right_x0 = min(src_w - 1, x + w)
+                    if right_x0 < int(src_w * 0.85) and band_y1 > band_y0:
+                        banner_hits = 0
+                        for g in gray_stack:
+                            strip = g[band_y0:band_y1, right_x0:]
+                            row_dark = (strip <= 34).mean(axis=1)
+                            if (row_dark >= 0.65).mean() >= 0.35:
+                                banner_hits += 1
+                        if banner_hits >= min_hits:
+                            is_dark_banner = True
+
+                if not in_corner and not is_dark_banner:
+                    continue
+
+                pad = max(8, min(16, int(max(w, h) * 0.18)))
+                bx = max(1, x - pad)
+                by = max(1, y - pad)
+                bw = (src_w - 2 - bx) if is_dark_banner else min(w + 2 * pad, src_w - 2 - bx)
+                bh = min(h + 2 * pad, src_h - 2 - by)
+                if bw >= 8 and bh >= 8:
+                    boxes.append({
+                        "x": bx,
+                        "y": by,
+                        "w": bw,
+                        "h": bh,
+                        "is_banner": 1 if is_dark_banner else 0,
+                        "raw_y": y,
+                        "raw_h": h,
+                    })
+                    logger.info("Detected static Kick logo/banner to remove: %s", boxes[-1])
+
+            return boxes[:2]
+        except Exception as exc:
+            logger.debug("Kick logo detection skipped: %s", exc)
+            return []
+
     def _trim_black_ui_bars(
         self,
         source_path: str,
@@ -499,6 +780,7 @@ class VideoProcessor:
         if layout_val == 'split_50':
             face_h = target_h // 2
             game_h = target_h - face_h
+            cap_overlay_info: Optional[Dict[str, Any]] = None
 
             if has_external_gp:
                 # Kick / custom gameplay mode: top 50% = streamer from input_path, bottom 50% = external gameplay clip
@@ -521,19 +803,82 @@ class VideoProcessor:
                     input_args.extend(['-stream_loop', '-1', '-t', f"{duration:.3f}", '-i', gameplay_path])
                     gp_trim = "setpts=PTS-STARTPTS"
 
+                attach_gp_only = bool(getattr(config, "attach_gameplay_only", False))
                 top_raw = norm_fc if norm_fc else {"x": 0, "y": 0, "w": src_w, "h": src_h}
-                fc_rect = self._trim_black_ui_bars(input_path, top_raw, start, duration, gray_frames=main_gray)
+                fc_rect = (
+                    top_raw
+                    if attach_gp_only
+                    else self._trim_black_ui_bars(input_path, top_raw, start, duration, gray_frames=main_gray)
+                )
+                kick_delogo_filters = ""
+                top_crop_offset_y = "(ih-oh)/2"
+                if attach_gp_only:
+                    sampled_bgr = self._sample_bgr_frames(input_path, start, duration, src_w, src_h)
+                    logo_boxes = self._detect_kick_logo_boxes(
+                        input_path, start, duration, src_w, src_h, bgr_frames=sampled_bgr
+                    )
+                    if src_h > src_w:
+                        seam_info = self._detect_portrait_seam_and_caption_mask(
+                            sampled_bgr, src_w, src_h, DEFAULT_TEMP_DIR, logo_boxes=logo_boxes
+                        )
+                        if seam_info and seam_info.get("seam_y"):
+                            seam_y = int(seam_info["seam_y"])
+                            fc_rect = {"x": 0, "y": 0, "w": src_w, "h": seam_y}
+                            scaled_top_h = int(round(seam_y * (float(target_w) / float(max(1, src_w)))))
+                            face_h = max(int(target_h * 0.38), min(int(target_h * 0.56), scaled_top_h))
+                            face_h = max(2, face_h - (face_h % 2))
+                            game_h = target_h - face_h
+                            top_crop_offset_y = "0"
+                            if seam_info.get("mask_path"):
+                                temp_files.append(seam_info["mask_path"])
+                                cap_overlay_info = seam_info
+                        else:
+                            mid_banners = [
+                                b for b in logo_boxes
+                                if b.get("is_banner") and int(src_h * 0.30) <= b.get("raw_y", 0) <= int(src_h * 0.78)
+                            ]
+                            if mid_banners:
+                                cut_bottom = max(2, min(src_h, min(b["raw_y"] for b in mid_banners)))
+                            else:
+                                cut_bottom = max(2, min(src_h, int(round(src_h * 0.56))))
+                            fc_rect = {"x": 0, "y": 0, "w": src_w, "h": cut_bottom}
+                            scaled_top_h = int(round(cut_bottom * (float(target_w) / float(max(1, src_w)))))
+                            face_h = max(int(target_h * 0.38), min(int(target_h * 0.58), scaled_top_h))
+                            face_h = max(2, face_h - (face_h % 2))
+                            game_h = target_h - face_h
+                            top_crop_offset_y = "0"
+
+                    valid_boxes = [
+                        b for b in logo_boxes
+                        if not (b.get("is_banner") and src_h > src_w)
+                        and (b["y"] + b["h"]) <= (fc_rect["y"] + fc_rect["h"])
+                        and b["x"] < (fc_rect["x"] + fc_rect["w"])
+                    ]
+                    if valid_boxes:
+                        kick_delogo_filters = "".join(
+                            f",delogo=x={b['x']}:y={b['y']}:w={b['w']}:h={b['h']}"
+                            for b in valid_boxes
+                        )
                 gp_rect = self._trim_black_ui_bars(
                     gameplay_path, {"x": 0, "y": 0, "w": gp_w, "h": gp_h},
                     gp_seek, min(duration, max(0.5, gp_dur - gp_seek)) if gp_dur > 0 else 1.0,
                 )
 
-                filters.append(
-                    f"[0:v]{v_trim},"
-                    f"crop={fc_rect['w']}:{fc_rect['h']}:{fc_rect['x']}:{fc_rect['y']},"
-                    f"scale={target_w}:{face_h}:force_original_aspect_ratio=increase,"
-                    f"crop={target_w}:{face_h},fps={out_fps},setsar=1[cam]"
-                )
+                if cap_overlay_info:
+                    filters.append(f"[0:v]{v_trim},split=2[src_top][src_cap]")
+                    filters.append(
+                        f"[src_top]{kick_delogo_filters.lstrip(',') + ',' if kick_delogo_filters else ''}"
+                        f"crop={fc_rect['w']}:{fc_rect['h']}:{fc_rect['x']}:{fc_rect['y']},"
+                        f"scale={target_w}:{face_h}:force_original_aspect_ratio=increase,"
+                        f"crop={target_w}:{face_h}:(iw-ow)/2:{top_crop_offset_y},fps={out_fps},setsar=1[cam]"
+                    )
+                else:
+                    filters.append(
+                        f"[0:v]{v_trim}{kick_delogo_filters},"
+                        f"crop={fc_rect['w']}:{fc_rect['h']}:{fc_rect['x']}:{fc_rect['y']},"
+                        f"scale={target_w}:{face_h}:force_original_aspect_ratio=increase,"
+                        f"crop={target_w}:{face_h}:(iw-ow)/2:{top_crop_offset_y},fps={out_fps},setsar=1[cam]"
+                    )
                 filters.append(
                     f"[1:v]{gp_trim},"
                     f"crop={gp_rect['w']}:{gp_rect['h']}:{gp_rect['x']}:{gp_rect['y']},"
@@ -574,7 +919,29 @@ class VideoProcessor:
                         f"scale={target_w}:{game_h}:force_original_aspect_ratio=increase,"
                         f"crop={target_w}:{game_h},setsar=1[game]"
                     )
-            filters.append("[cam][game]vstack=inputs=2,format=yuv420p[v_main]")
+            if cap_overlay_info:
+                scale_r = float(target_w) / float(max(1, src_w))
+                out_cw = max(2, int(round(cap_overlay_info["cap_w"] * scale_r)))
+                out_ch = max(2, int(round(cap_overlay_info["cap_h"] * scale_r)))
+                out_cx = max(0, min(target_w - out_cw, int(round(cap_overlay_info["cap_x"] * scale_r))))
+                gap_px = int(round(float(cap_overlay_info.get("overlay_gap_px", 0)) * scale_r))
+                out_cy = min(target_h - out_ch - 16, face_h + max(0, gap_px))
+                mask_idx = sum(1 for arg in input_args if arg == '-i')
+                input_args.extend(['-loop', '1', '-t', f"{duration:.3f}", '-i', cap_overlay_info["mask_path"]])
+                filters.append("[cam][game]vstack=inputs=2[v_split]")
+                filters.append(
+                    f"[src_cap]crop={cap_overlay_info['cap_w']}:{cap_overlay_info['cap_h']}:{cap_overlay_info['cap_x']}:{cap_overlay_info['cap_y']},"
+                    f"scale={out_cw}:{out_ch},fps={out_fps},format=rgb24[cap_rgb]"
+                )
+                filters.append(
+                    f"[{mask_idx}:v]scale={out_cw}:{out_ch},fps={out_fps},format=gray[cap_a]"
+                )
+                filters.append("[cap_rgb][cap_a]alphamerge[cap_rgba]")
+                filters.append(
+                    f"[v_split][cap_rgba]overlay={out_cx}:{out_cy}:eof_action=pass,format=yuv420p[v_main]"
+                )
+            else:
+                filters.append("[cam][game]vstack=inputs=2,format=yuv420p[v_main]")
             vlabel = '[v_main]'
             bg_fg_top_y: Optional[float] = None
         else:

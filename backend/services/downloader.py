@@ -55,6 +55,27 @@ class VideoDownloader:
             info_dict,
             main_streamer=detected_streamer,
         )
+        raw_heatmap = info_dict.get('heatmap')
+        heatmap_peaks: List[Dict[str, float]] = []
+        if isinstance(raw_heatmap, list):
+            for entry in raw_heatmap:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    val = float(entry.get('value', 0) or 0)
+                    st = float(entry.get('start_time', entry.get('start', 0)) or 0)
+                    en = float(entry.get('end_time', entry.get('end', st)) or st)
+                except (TypeError, ValueError):
+                    continue
+                if val >= 0.45 and en > st:
+                    heatmap_peaks.append({
+                        "start": round(st, 1),
+                        "end": round(en, 1),
+                        "value": round(val, 4),
+                    })
+            if len(heatmap_peaks) > 40:
+                heatmap_peaks = sorted(heatmap_peaks, key=lambda x: x["value"], reverse=True)[:40]
+                heatmap_peaks.sort(key=lambda x: x["start"])
         self.cache.update_meta(
             url_key,
             streamer_name=detected_streamer,
@@ -63,6 +84,7 @@ class VideoDownloader:
             video_thumbnail=thumb,
             channel_url=channel_url,
             video_cohosts=meta_creators or None,
+            heatmap=heatmap_peaks or None,
         )
 
     def _ensure_cached_online_metadata(self, url_key: str, url: str) -> None:
@@ -225,16 +247,9 @@ class VideoDownloader:
         eff_end = float(r_end) if (has_section and r_end is not None) else total_dur
         eff_dur = max(0.0, eff_end - eff_start) if eff_end > 0 else total_dur
 
-        # Download full 1080p once when user asks for 10+ clips on a medium VOD (<=90 min) without review mode;
-        # otherwise keep Audio-First / Low-res scan for long or unknown-duration streams.
-        target_clips = int(getattr(job.input.clip_config, 'target_count', 10) or 10)
-        review_mode = bool(getattr(job.input.clip_config, 'review_before_render', False))
-        prefer_full_hd_once = (
-            target_clips >= FULL_VOD_BATCH_MIN_CLIPS
-            and 0.0 < eff_dur <= FULL_VOD_BATCH_MAX_DURATION
-            and not review_mode
-        )
-        should_scan_light = (not prefer_full_hd_once) and ((eff_dur == 0.0) or (eff_dur > AUDIO_FIRST_MIN_DURATION))
+        # Always use Audio-First / Low-res scan for streams over 3 minutes (or unknown duration)
+        # so only selected 1080p clip sections are downloaded later instead of the whole VOD.
+        should_scan_light = (eff_dur == 0.0) or (eff_dur > AUDIO_FIRST_MIN_DURATION)
         if should_scan_light:
             if has_audio_only_fmt:
                 scan_mode = "audio"
@@ -243,11 +258,6 @@ class VideoDownloader:
                 # Muxed HLS sites (e.g. Kick / Twitch) lack audio-only tracks: use lowest resolution instead of 1080p
                 scan_mode = "lowres"
                 logger.info("Low-res Scan-First mode enabled for muxed stream (dur=%.1fs, skipping 1080p download)", eff_dur)
-        elif prefer_full_hd_once:
-            logger.info(
-                "Batch full-1080p mode enabled (target_count=%d, dur=%.1fs <= %.0fs) to avoid %d section downloads",
-                target_clips, eff_dur, FULL_VOD_BATCH_MAX_DURATION, target_clips,
-            )
 
         if progress_callback:
             if scan_mode == "audio":
@@ -390,6 +400,7 @@ class VideoDownloader:
         job_id: str,
         cancel_check=None,
         pause_check=None,
+        progress_callback=None,
     ) -> str:
         """Download full 1080p stream once (with MediaCache) so large multi-clip batches slice locally."""
         while pause_check and pause_check():
@@ -417,7 +428,7 @@ class VideoDownloader:
             'fragment_retries': 5,
             'extractor_retries': 3,
             'concurrent_fragment_downloads': 4,
-            'progress_hooks': [self._make_progress_hook(None, None, cancel_check, pause_check)],
+            'progress_hooks': [self._make_progress_hook(None, progress_callback, cancel_check, pause_check)],
         }
         ff_dir = os.path.dirname(self.ffmpeg_path)
         if ff_dir:
@@ -449,6 +460,7 @@ class VideoDownloader:
         end: float,
         cancel_check=None,
         pause_check=None,
+        progress_callback=None,
     ) -> str:
         """Fetch only the [start, end] 1080p clip segment, falling back to full 1080p cache + local slice on 403."""
         while pause_check and pause_check():
@@ -478,7 +490,7 @@ class VideoDownloader:
             'fragment_retries': 5,
             'extractor_retries': 3,
             'concurrent_fragment_downloads': 4,
-            'progress_hooks': [self._make_progress_hook(None, None, cancel_check, pause_check)],
+            'progress_hooks': [self._make_progress_hook(None, progress_callback, cancel_check, pause_check)],
         }
         ff_dir = os.path.dirname(self.ffmpeg_path)
         if ff_dir:
@@ -518,7 +530,7 @@ class VideoDownloader:
         logger.info("Falling back to full 1080p native yt-dlp download + local slice for %s", url_key)
         try:
             full_resolved = self.download_full_vod_for_batch(
-                url, job_id, cancel_check=cancel_check, pause_check=pause_check
+                url, job_id, cancel_check=cancel_check, pause_check=pause_check, progress_callback=progress_callback
             )
         except Exception as exc:
             raise RuntimeError(f"Failed to download 1080p clip section {clip_idx + 1}: {last_err or exc}") from exc
@@ -527,7 +539,18 @@ class VideoDownloader:
             return seg_mp4
         return full_resolved
 
+    @staticmethod
+    def _emit_cb(progress_callback, pct: float, step: str, message: str, telemetry: Optional[Dict[str, Any]] = None):
+        if not progress_callback:
+            return
+        try:
+            progress_callback(pct, step, message, telemetry)
+        except TypeError:
+            progress_callback(pct, step, message)
+
     def _make_progress_hook(self, job: Optional[ClipJob], progress_callback, cancel_check=None, pause_check=None):
+        last_emit = [0.0]
+
         def hook(d):
             while pause_check and pause_check():
                 if cancel_check and cancel_check():
@@ -537,16 +560,63 @@ class VideoDownloader:
                 raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
             if not progress_callback:
                 return
-            if d['status'] == 'downloading':
-                total = d.get('total_bytes') or d.get('total_bytes_estimate', 0)
-                downloaded = d.get('downloaded_bytes', 0)
+            status = d.get('status')
+            if status == 'downloading':
+                now = time.monotonic()
+                if (now - last_emit[0]) < 0.28:
+                    return
+                last_emit[0] = now
+                total = int(d.get('total_bytes') or d.get('total_bytes_estimate') or 0)
+                downloaded = int(d.get('downloaded_bytes') or 0)
+                speed = float(d.get('speed') or 0.0)
+                dl_eta = d.get('eta')
+                frag_i = d.get('fragment_index')
+                frag_n = d.get('fragment_count')
+                speed_txt = f" · {speed / (1024 * 1024):.1f} MB/s" if speed > 0 else ""
+                eta_txt = f" · ETA {int(dl_eta)}s" if isinstance(dl_eta, (int, float)) and dl_eta >= 0 else ""
+                tel: Dict[str, Any] = {
+                    "phase": "downloading",
+                    "speed_bps": round(speed, 1),
+                    "downloaded_bytes": downloaded,
+                    "total_bytes": total,
+                    "dl_eta_sec": int(dl_eta) if isinstance(dl_eta, (int, float)) and dl_eta >= 0 else None,
+                    "fragment_index": frag_i,
+                    "fragment_count": frag_n,
+                    "active_downloads": 1,
+                }
                 if total > 0:
                     pct = min(0.1 + (downloaded / total) * 0.8, 0.9)
-                    progress_callback(pct, "downloading", f"Downloading... {downloaded/1024/1024:.1f}MB / {total/1024/1024:.1f}MB")
+                    self._emit_cb(
+                        progress_callback,
+                        pct,
+                        "downloading",
+                        f"Downloading... {downloaded/1024/1024:.1f} MB / {total/1024/1024:.1f} MB{speed_txt}{eta_txt}",
+                        tel,
+                    )
                 elif downloaded > 0:
-                    progress_callback(0.35, "downloading", f"Downloading lightweight stream... {downloaded/1024/1024:.1f}MB")
-            elif d['status'] == 'finished':
-                progress_callback(0.9, "downloading", "Download finished, processing...")
+                    self._emit_cb(
+                        progress_callback,
+                        0.35,
+                        "downloading",
+                        f"Downloading stream... {downloaded/1024/1024:.1f} MB{speed_txt}{eta_txt}",
+                        tel,
+                    )
+            elif status == 'finished':
+                total = int(d.get('total_bytes') or d.get('downloaded_bytes') or 0)
+                self._emit_cb(
+                    progress_callback,
+                    0.9,
+                    "downloading",
+                    "Download finished, finalizing stream...",
+                    {
+                        "phase": "downloading",
+                        "speed_bps": 0.0,
+                        "downloaded_bytes": total,
+                        "total_bytes": total,
+                        "dl_eta_sec": 0,
+                        "active_downloads": 0,
+                    },
+                )
         return hook
 
     def get_video_info(self, file_path: str) -> Dict[str, Any]:
